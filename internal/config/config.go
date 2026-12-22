@@ -66,6 +66,7 @@ type PinConfig struct {
 	HighPriceThreshold        float64 `yaml:"high_price_threshold" json:"high_price_threshold"`
 	HighPriceMinAmpPct        float64 `yaml:"high_price_min_amp_pct" json:"high_price_min_amp_pct"`
 	HighPriceCrossRefPct      float64 `yaml:"high_price_cross_ref_pct" json:"high_price_cross_ref_pct"`
+	HighPriceAlertOnly        bool    `yaml:"high_price_alert_only" json:"high_price_alert_only"`
 	Tier2AmpPct               float64 `yaml:"tier2_amp_pct" json:"tier2_amp_pct"`
 	Tier1OrderUSDT            float64 `yaml:"tier1_order_usdt" json:"tier1_order_usdt"`
 	Tier2OrderUSDT            float64 `yaml:"tier2_order_usdt" json:"tier2_order_usdt"`
@@ -180,6 +181,7 @@ func DefaultConfig() Config {
 				HighPriceThreshold:   30.0,
 				HighPriceMinAmpPct:   1.0,
 				HighPriceCrossRefPct: 5.0,
+				HighPriceAlertOnly:   true,
 				Tier2AmpPct:          25.0,
 				Tier1OrderUSDT:       200.0,
 				Tier2OrderUSDT:       400.0,

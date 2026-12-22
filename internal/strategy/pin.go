@@ -40,9 +40,11 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 
 	minAmp1K := pinCfg.MinAmp1KPct
 	minAmp2K := pinCfg.MinAmp2KPct
+	min2KDelta := 0.5
 	if pinCfg.HighPriceThreshold > 0 && snap.Price > pinCfg.HighPriceThreshold && pinCfg.HighPriceMinAmpPct > 0 {
 		minAmp1K = pinCfg.HighPriceMinAmpPct
 		minAmp2K = pinCfg.HighPriceMinAmpPct
+		min2KDelta = 0.15
 	}
 
 	var out []Signal
@@ -57,7 +59,7 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KUpAmp(prev, cur)
-			if amp2k >= minAmp2K && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KUp, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta && e.allowAlert(snap.Symbol, SignalPin2KUp, now, pinCfg.AlertDebounceSeconds) {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KUp, "[Pin 2K 上涨振幅警报]", "SELL", amp2k, true)
 				out = append(out, sig)
 			}
@@ -74,7 +76,7 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KDownAmp(prev, cur)
-			if amp2k >= minAmp2K && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KDown, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta && e.allowAlert(snap.Symbol, SignalPin2KDown, now, pinCfg.AlertDebounceSeconds) {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KDown, "[Pin 2K 下跌振幅警报]", "BUY", amp2k, true)
 				out = append(out, sig)
 			}
@@ -159,6 +161,8 @@ func (e *PinEngine) buildPinSignal(
 	// Data integrity gate: 20d high/low required
 	if cfg.Risk.Require20dHistory && !snap.History20dReady {
 		sig.PauseReason = "20日高低点历史不完整，等待完整历史数据"
+	} else if pinCfg.HighPriceAlertOnly && pinCfg.HighPriceThreshold > 0 && price > pinCfg.HighPriceThreshold && amp < pinCfg.MinAmp1KPct {
+		sig.PauseReason = fmt.Sprintf("高价币(>%.0fU) %.2f%% 仅观察警报，未达 %.0f%% 下单门槛", pinCfg.HighPriceThreshold, amp, pinCfg.MinAmp1KPct)
 	}
 
 	// --- Non-offsetting Star Scoring Engine (+X / -Y) ---

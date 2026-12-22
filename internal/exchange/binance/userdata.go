@@ -149,7 +149,10 @@ func (u *UserDataStream) Run(ctx context.Context) {
 				break
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-			u.dispatch(payload)
+			if u.dispatch(payload) {
+				log.Printf("[UDS] listenKeyExpired received, reconnecting with fresh listenKey")
+				break
+			}
 		}
 
 		close(done)
@@ -157,10 +160,8 @@ func (u *UserDataStream) Run(ctx context.Context) {
 	}
 }
 
-func (u *UserDataStream) dispatch(raw []byte) {
-	if u.onOrder == nil {
-		return
-	}
+// dispatch handles a User Data Stream message and returns true if listenKeyExpired requires reconnect.
+func (u *UserDataStream) dispatch(raw []byte) bool {
 	var msg struct {
 		EventType string `json:"e"`
 		EventTime int64  `json:"E"`
@@ -183,10 +184,13 @@ func (u *UserDataStream) dispatch(raw []byte) {
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		log.Printf("[UDS] decode error: %v", err)
-		return
+		return false
 	}
-	if msg.EventType != "ORDER_TRADE_UPDATE" {
-		return
+	if msg.EventType == "listenKeyExpired" {
+		return true
+	}
+	if msg.EventType != "ORDER_TRADE_UPDATE" || u.onOrder == nil {
+		return false
 	}
 	o := msg.Order
 	u.onOrder(OrderTradeEvent{
@@ -206,4 +210,5 @@ func (u *UserDataStream) dispatch(raw []byte) {
 		RealizedPnL:   parseFloat(o.RealizedPnL),
 		Commission:    parseFloat(o.Commission),
 	})
+	return false
 }

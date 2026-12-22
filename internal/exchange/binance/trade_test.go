@@ -93,8 +93,14 @@ func TestUserDataStreamDispatch(t *testing.T) {
 		got = ev
 	})
 	payload := []byte(`{"e":"ORDER_TRADE_UPDATE","E":1766320000000,"o":{"s":"AGTUSDT","c":"FOMO-SL-1","S":"BUY","o":"STOP_MARKET","x":"TRADE","X":"FILLED","i":123456,"q":"5000","L":"0.036","ap":"0.036","z":"5000","n":"0.072","rp":"-4.5","ps":"SHORT"}}`)
-	uds.dispatch(payload)
+	if expired := uds.dispatch(payload); expired {
+		t.Fatalf("ORDER_TRADE_UPDATE should not signal listenKeyExpired")
+	}
 	if got.Symbol != "AGTUSDT" || got.OrderID != 123456 || got.PositionSide != "SHORT" || got.OrderType != "STOP_MARKET" || got.RealizedPnL != -4.5 {
 		t.Fatalf("unexpected UDS event: %+v", got)
+	}
+
+	if expired := uds.dispatch([]byte(`{"e":"listenKeyExpired","E":1766320005000}`)); !expired {
+		t.Fatalf("expected listenKeyExpired to return true")
 	}
 }

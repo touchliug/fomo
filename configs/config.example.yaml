@@ -35,6 +35,7 @@ trading:
     high_price_threshold: 30.0    # 高价币价格门槛 (USDT)
     high_price_min_amp_pct: 1.0   # 高价币 Pin 触发最小振幅 (%)
     high_price_cross_ref_pct: 5.0 # 高价币 10m 金叉参考幅度 (%)
+    high_price_alert_only: true   # 高价币在未达常规 8% 振幅前仅推送警报、不自动下单
     tier2_amp_pct: 25.0           # 加强档位振幅阈值 (%)
     tier1_order_usdt: 200.0       # 8-25% 下单金额 (USDT)
     tier2_order_usdt: 400.0       # 25%+ 下单金额 (USDT)

@@ -20,17 +20,19 @@ import (
 
 // LiveExecutor executes real Binance USD-M Futures orders strictly in Hedge Mode (双向持仓).
 type LiveExecutor struct {
-	mu           sync.Mutex
-	positions    map[string]*Position   // keyed by symbol:positionSide
-	limitOrders  map[string]*LimitOrder // keyed by symbol:strategy
-	levApplied   map[string]int
-	client       *binance.TradeClient
-	hub          *market.Hub
-	store        *store.Store
-	onClosed     func(CloseReceipt)
-	onLimitFill  func(Position)
-	onAlert      func(string)
-	seq          atomic.Int64
+	mu              sync.Mutex
+	positions       map[string]*Position   // keyed by symbol:positionSide
+	limitOrders     map[string]*LimitOrder // keyed by symbol:strategy
+	levApplied      map[string]int
+	protectedOrders map[string]bool // idempotency guard by orderID/clientOrderID
+	untrackedWarned map[string]bool // reconcile alert dedup
+	client          *binance.TradeClient
+	hub             *market.Hub
+	store           *store.Store
+	onClosed        func(CloseReceipt)
+	onLimitFill     func(Position)
+	onAlert         func(string)
+	seq             atomic.Int64
 }
 
 func NewLiveExecutor(
@@ -42,15 +44,17 @@ func NewLiveExecutor(
 	onAlert func(string),
 ) (*LiveExecutor, error) {
 	l := &LiveExecutor{
-		positions:   make(map[string]*Position),
-		limitOrders: make(map[string]*LimitOrder),
-		levApplied:  make(map[string]int),
-		client:      tc,
-		hub:         hub,
-		store:       st,
-		onClosed:    onClosed,
-		onLimitFill: onLimitFill,
-		onAlert:     onAlert,
+		positions:       make(map[string]*Position),
+		limitOrders:     make(map[string]*LimitOrder),
+		levApplied:      make(map[string]int),
+		protectedOrders: make(map[string]bool),
+		untrackedWarned: make(map[string]bool),
+		client:          tc,
+		hub:             hub,
+		store:           st,
+		onClosed:        onClosed,
+		onLimitFill:     onLimitFill,
+		onAlert:         onAlert,
 	}
 	if st != nil {
 		open, err := st.OpenOrders("live")
@@ -239,6 +243,23 @@ func (l *LiveExecutor) registerFilledAndProtect(
 	manualClose bool,
 	cfg config.Config,
 ) (Position, error) {
+	key := posKey(symbol, ps)
+
+	// Idempotency guard: prevent duplicate protection when both REST (-2011 QueryOrder) and UDS report the same fill.
+	l.mu.Lock()
+	if orderID != "" && l.protectedOrders[orderID] {
+		if cur, ok := l.positions[key]; ok {
+			cp := *cur
+			l.mu.Unlock()
+			return cp, nil
+		}
+		l.mu.Unlock()
+		return Position{}, fmt.Errorf("order %s already processed", orderID)
+	}
+	if orderID != "" {
+		l.protectedOrders[orderID] = true
+	}
+
 	flt, _ := l.hub.Filter(symbol)
 	slPct := cfg.Trading.StopLossPct / 100.0
 	rawSL := fillPx * (1.0 + slPct)
@@ -254,6 +275,27 @@ func (l *LiveExecutor) registerFilledAndProtect(
 	if err != nil {
 		qtyStr = strconv.FormatFloat(fillQty, 'f', 4, 64)
 	}
+
+	// Pre-register position BEFORE placing STOP_MARKET so an instantaneous UDS stop fill is never missed.
+	now := time.Now().UTC()
+	pos := &Position{
+		OrderID:      orderID,
+		Mode:         "live",
+		Symbol:       symbol,
+		Strategy:     strategyName,
+		Side:         side,
+		PositionSide: ps,
+		ManualClose:  manualClose,
+		EntryPrice:   fillPx,
+		Quantity:     fillQty,
+		NotionalUSDT: fillPx * fillQty,
+		StopLoss:     slPx,
+		StopLossPct:  cfg.Trading.StopLossPct,
+		BestPrice:    fillPx,
+		OpenedAt:     now,
+	}
+	l.positions[key] = pos
+	l.mu.Unlock()
 
 	closeSide := CloseOrderSideForPosition(ps)
 	var stopOrderID string
@@ -281,7 +323,13 @@ func (l *LiveExecutor) registerFilledAndProtect(
 	}
 
 	if stopErr != nil {
-		// Naked position protection: immediately close at market!
+		// Remove pre-registered position and immediately close at market (naked position protection).
+		l.mu.Lock()
+		if cur, ok := l.positions[key]; ok && cur.OrderID == orderID {
+			delete(l.positions, key)
+		}
+		l.mu.Unlock()
+
 		log.Printf("[Live] CRITICAL: stop-loss placement failed 3x for %s (%s): %v -> emergency closing!", symbol, ps, stopErr)
 		_, closeErr := l.client.PlaceOrder(ctx, binance.OrderParams{
 			Symbol:           symbol,
@@ -297,28 +345,11 @@ func (l *LiveExecutor) registerFilledAndProtect(
 		return Position{}, fmt.Errorf("stop-loss failed (%v), emergency close triggered (err=%v)", stopErr, closeErr)
 	}
 
-	now := time.Now().UTC()
-	pos := &Position{
-		OrderID:       orderID,
-		Mode:          "live",
-		Symbol:        symbol,
-		Strategy:      strategyName,
-		Side:          side,
-		PositionSide:  ps,
-		StopOrderID:   stopOrderID,
-		ManualClose:   manualClose,
-		EntryPrice:    fillPx,
-		Quantity:      fillQty,
-		NotionalUSDT:  fillPx * fillQty,
-		StopLoss:      slPx,
-		StopLossPct:   cfg.Trading.StopLossPct,
-		BestPrice:     fillPx,
-		OpenedAt:      now,
-	}
-
-	key := posKey(symbol, ps)
 	l.mu.Lock()
-	l.positions[key] = pos
+	if cur, ok := l.positions[key]; ok && cur.OrderID == orderID {
+		cur.StopOrderID = stopOrderID
+	}
+	pos.StopOrderID = stopOrderID
 	l.mu.Unlock()
 
 	if l.store != nil {
@@ -377,19 +408,38 @@ func (l *LiveExecutor) UpsertLimitOrder(ctx context.Context, req LimitOrder, cfg
 	key := limitKey(req.Symbol, req.Strategy)
 
 	l.mu.Lock()
-	existing := l.limitOrders[key]
+	var existing *LimitOrder
+	if cur, ok := l.limitOrders[key]; ok {
+		cp := *cur
+		existing = &cp
+	}
 	l.mu.Unlock()
 
 	if existing != nil {
 		if math.Abs(px-existing.Price)/existing.Price < 0.002 && math.Abs(qty-existing.Quantity)/existing.Quantity < 0.01 {
 			return *existing, nil
 		}
-		if oid, parseErr := strconv.ParseInt(existing.OrderID, 10, 64); parseErr == nil {
-			if err := l.client.CancelOrder(ctx, existing.Symbol, oid, ""); err != nil {
-				// If cancel failed because order already filled/canceled, check status before proceeding.
-				if !strings.Contains(err.Error(), "-2011") {
-					return LimitOrder{}, fmt.Errorf("cancel old limit %s: %w", existing.OrderID, err)
+		oid, _ := strconv.ParseInt(existing.OrderID, 10, 64)
+		if cancelErr := l.client.CancelOrder(ctx, existing.Symbol, oid, existing.ClientOrderID); cancelErr != nil {
+			// Check whether the old order already filled before cancel (-2011 or race) -> protect immediately!
+			qResp, qErr := l.client.QueryOrder(ctx, existing.Symbol, oid, existing.ClientOrderID)
+			if qErr == nil && qResp.ExecutedQtyFloat() > 0 {
+				l.mu.Lock()
+				delete(l.limitOrders, key)
+				l.mu.Unlock()
+				fillPx := qResp.AvgPriceFloat()
+				if fillPx <= 0 {
+					fillPx = existing.Price
 				}
+				fillID := strconv.FormatInt(qResp.OrderID, 10)
+				pos, protErr := l.registerFilledAndProtect(ctx, existing.Symbol, existing.Strategy, existing.Side, existing.PositionSide, fillID, fillPx, qResp.ExecutedQtyFloat(), existing.ManualClose, cfg)
+				if protErr == nil && l.onLimitFill != nil {
+					l.onLimitFill(pos)
+				}
+				return LimitOrder{}, fmt.Errorf("old limit order %s filled before cancel (protected)", fillID)
+			}
+			if !strings.Contains(cancelErr.Error(), "-2011") {
+				return LimitOrder{}, fmt.Errorf("cancel old limit %s: %w", existing.OrderID, cancelErr)
 			}
 		}
 		l.mu.Lock()
@@ -399,22 +449,10 @@ func (l *LiveExecutor) UpsertLimitOrder(ctx context.Context, req LimitOrder, cfg
 
 	l.ensureLeverage(ctx, req.Symbol, cfg.Trading.DefaultLeverage)
 	cid := fmt.Sprintf("FOMO-L-%d-%d", time.Now().UnixMilli(), l.seq.Add(1))
-	resp, err := l.client.PlaceOrder(ctx, binance.OrderParams{
-		Symbol:           req.Symbol,
-		Side:             req.Side,
-		PositionSide:     ps,
-		Type:             "LIMIT",
-		TimeInForce:      "GTX",
-		Price:            pxStr,
-		Quantity:         qtyStr,
-		NewClientOrderID: cid,
-	})
-	if err != nil {
-		return LimitOrder{}, err
-	}
-	lo := &LimitOrder{
+
+	// Pre-register placeholder by ClientOrderID BEFORE PlaceOrder so an instant UDS fill is never missed.
+	placeholder := &LimitOrder{
 		ClientOrderID: cid,
-		OrderID:       strconv.FormatInt(resp.OrderID, 10),
 		Mode:          "live",
 		Symbol:        req.Symbol,
 		Strategy:      req.Strategy,
@@ -427,9 +465,40 @@ func (l *LiveExecutor) UpsertLimitOrder(ctx context.Context, req LimitOrder, cfg
 		UpdatedAt:     time.Now().UTC(),
 	}
 	l.mu.Lock()
-	l.limitOrders[key] = lo
+	l.limitOrders[key] = placeholder
 	l.mu.Unlock()
-	return *lo, nil
+
+	resp, err := l.client.PlaceOrder(ctx, binance.OrderParams{
+		Symbol:           req.Symbol,
+		Side:             req.Side,
+		PositionSide:     ps,
+		Type:             "LIMIT",
+		TimeInForce:      "GTX",
+		Price:            pxStr,
+		Quantity:         qtyStr,
+		NewClientOrderID: cid,
+	})
+	if err != nil {
+		l.mu.Lock()
+		if cur, ok := l.limitOrders[key]; ok && cur.ClientOrderID == cid {
+			delete(l.limitOrders, key)
+		}
+		l.mu.Unlock()
+		return LimitOrder{}, err
+	}
+
+	oidStr := strconv.FormatInt(resp.OrderID, 10)
+	l.mu.Lock()
+	if cur, ok := l.limitOrders[key]; ok && cur.ClientOrderID == cid {
+		cur.OrderID = oidStr
+		cur.UpdatedAt = time.Now().UTC()
+		cp := *cur
+		l.mu.Unlock()
+		return cp, nil
+	}
+	l.mu.Unlock()
+	placeholder.OrderID = oidStr
+	return *placeholder, nil
 }
 
 func (l *LiveExecutor) CancelLimitOrder(ctx context.Context, symbol, strategyName string) error {
@@ -569,26 +638,51 @@ func (l *LiveExecutor) closePosition(ctx context.Context, pos Position, reason s
 
 // HandleOrderTradeUpdate processes Binance User Data Stream ORDER_TRADE_UPDATE events in real time.
 func (l *LiveExecutor) HandleOrderTradeUpdate(ctx context.Context, ev binance.OrderTradeEvent, cfg config.Config) {
-	if ev.OrderStatus != "FILLED" {
-		if ev.OrderStatus == "CANCELED" || ev.OrderStatus == "EXPIRED" {
-			l.mu.Lock()
-			for k, lo := range l.limitOrders {
-				if lo.OrderID == strconv.FormatInt(ev.OrderID, 10) || (ev.ClientOrderID != "" && lo.ClientOrderID == ev.ClientOrderID) {
-					delete(l.limitOrders, k)
-				}
+	oidStr := strconv.FormatInt(ev.OrderID, 10)
+
+	// Handle terminal CANCELED / EXPIRED limit orders — critically protect any partial fill (CumFilledQty > 0)!
+	if ev.OrderStatus == "CANCELED" || ev.OrderStatus == "EXPIRED" {
+		var matched *LimitOrder
+		l.mu.Lock()
+		for k, lo := range l.limitOrders {
+			if (lo.OrderID != "" && lo.OrderID == oidStr) || (ev.ClientOrderID != "" && lo.ClientOrderID == ev.ClientOrderID) {
+				cp := *lo
+				matched = &cp
+				delete(l.limitOrders, k)
+				break
 			}
-			l.mu.Unlock()
+		}
+		l.mu.Unlock()
+
+		if matched != nil && ev.CumFilledQty > 0 {
+			fillPx := ev.AvgPrice
+			if fillPx <= 0 {
+				fillPx = ev.LastPrice
+			}
+			if fillPx <= 0 {
+				fillPx = matched.Price
+			}
+			pos, err := l.registerFilledAndProtect(ctx, matched.Symbol, matched.Strategy, matched.Side, matched.PositionSide, oidStr, fillPx, ev.CumFilledQty, matched.ManualClose, cfg)
+			if err != nil {
+				log.Printf("[Live UDS] protect partially-filled canceled limit failed (%s): %v", matched.Symbol, err)
+				return
+			}
+			if l.onLimitFill != nil {
+				l.onLimitFill(pos)
+			}
 		}
 		return
 	}
 
-	oidStr := strconv.FormatInt(ev.OrderID, 10)
+	if ev.OrderStatus != "FILLED" {
+		return
+	}
 
 	// 1. Check if a resting moving LIMIT order filled -> attach atomic stop-loss!
 	var matchedLimit *LimitOrder
 	l.mu.Lock()
 	for k, lo := range l.limitOrders {
-		if lo.OrderID == oidStr || (ev.ClientOrderID != "" && lo.ClientOrderID == ev.ClientOrderID) {
+		if (lo.OrderID != "" && lo.OrderID == oidStr) || (ev.ClientOrderID != "" && lo.ClientOrderID == ev.ClientOrderID) {
 			cp := *lo
 			matchedLimit = &cp
 			delete(l.limitOrders, k)
@@ -679,18 +773,31 @@ func (l *LiveExecutor) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	activeOnExchange := make(map[string]bool)
+	activeOnExchange := make(map[string]binance.PositionRisk)
 	for _, r := range risks {
 		if math.Abs(r.AmtFloat()) > 0 {
-			activeOnExchange[posKey(r.Symbol, r.PositionSide)] = true
+			activeOnExchange[posKey(r.Symbol, r.PositionSide)] = r
 		}
 	}
+
 	var stale []Position
+	var untracked []binance.PositionRisk
 	l.mu.Lock()
 	for k, pos := range l.positions {
-		if !activeOnExchange[k] {
+		if _, ok := activeOnExchange[k]; !ok {
 			stale = append(stale, *pos)
 			delete(l.positions, k)
+		}
+	}
+	for k, r := range activeOnExchange {
+		if _, tracked := l.positions[k]; !tracked && !l.untrackedWarned[k] {
+			l.untrackedWarned[k] = true
+			untracked = append(untracked, r)
+		}
+	}
+	for k := range l.untrackedWarned {
+		if _, ok := activeOnExchange[k]; !ok {
+			delete(l.untrackedWarned, k)
 		}
 	}
 	l.mu.Unlock()
@@ -705,6 +812,12 @@ func (l *LiveExecutor) Reconcile(ctx context.Context) error {
 			_ = l.store.CloseOrder(pos.OrderID, pos.EntryPrice, "对账同步：交易所已无该仓位", 0, pos.EntryFeeUSDT, time.Now().UTC())
 		}
 		log.Printf("[Live Reconcile] cleared closed position %s (%s)", pos.Symbol, pos.PositionSide)
+	}
+	for _, r := range untracked {
+		log.Printf("[Live Reconcile] WARNING: untracked exchange position %s (%s) amt=%s entry=%s", r.Symbol, r.PositionSide, r.PositionAmt, r.EntryPrice)
+		if l.onAlert != nil {
+			l.onAlert(fmt.Sprintf("⚠️ [实盘对账提醒]\n检测到交易所存在未在本系统登记的持仓：\n%s (%s) 数量=%s 均价=%s\n请确认是否手动在交易所管理止损。", r.Symbol, r.PositionSide, r.PositionAmt, r.EntryPrice))
+		}
 	}
 	return nil
 }

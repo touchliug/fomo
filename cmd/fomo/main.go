@@ -253,12 +253,13 @@ func main() {
 				action = "PAUSED"
 				actionNote = dec.Reason
 				if dec.DailyLossBreached && curCfg.AutoOrder {
-					// Auto-disable AutoOrder on daily max loss circuit breaker
+					// Auto-disable AutoOrder and cancel all resting moving limits on daily max loss circuit breaker
 					_, _ = cfgMgr.Update(func(c *config.Config) error {
 						c.AutoOrder = false
 						return nil
 					})
-					notifier.Broadcast(ctx, fmt.Sprintf("🚨 [单日亏损熔断]\n%s\n已自动关闭全局「自动下单」总开关！", dec.Reason))
+					canceled := exec.CancelAllLimits(ctx)
+					notifier.Broadcast(ctx, fmt.Sprintf("🚨 [单日亏损熔断]\n%s\n已自动关闭全局「自动下单」总开关，并撤销 %d 笔活跃限价挂单！", dec.Reason, canceled))
 				}
 			}
 		}
@@ -299,6 +300,24 @@ func main() {
 		}
 		lastLimitMinute[snap.Symbol] = snap.Current1m.OpenTime
 		limitMinMu.Unlock()
+
+		now := time.Now()
+		// Enforce WS delay, per-symbol cooldown, and daily max loss circuit breaker on moving limits.
+		if curCfg.Risk.MaxWSDelaySeconds > 0 {
+			if lastWS := hub.LastWSUpdate(); !lastWS.IsZero() && now.Sub(lastWS) > time.Duration(curCfg.Risk.MaxWSDelaySeconds)*time.Second {
+				return
+			}
+		}
+		if riskGate.IsCoolingDown(snap.Symbol, curCfg.Trading.Pin.CooldownSeconds, now) {
+			return
+		}
+		if curCfg.Risk.DailyMaxLossUSDT > 0 {
+			startOfDay := now.UTC().Truncate(24 * time.Hour)
+			dailyPnL, _, _, _ := st.DailyRealizedPnL(startOfDay, string(curCfg.RunMode))
+			if dailyPnL <= -curCfg.Risk.DailyMaxLossUSDT {
+				return
+			}
+		}
 
 		exec := activeExec()
 

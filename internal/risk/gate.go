@@ -129,3 +129,20 @@ func (g *Gate) RecordOrder(symbol string, now time.Time) {
 	g.lastOrderMap[symbol] = now
 	g.mu.Unlock()
 }
+
+// IsCoolingDown reports whether `symbol` is currently within its post-order cooldown window.
+func (g *Gate) IsCoolingDown(symbol string, cooldownSec int, now time.Time) bool {
+	if cooldownSec <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cd := time.Duration(cooldownSec) * time.Second
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if last, ok := g.lastOrderMap[symbol]; ok && now.Sub(last) < cd {
+		return true
+	}
+	return false
+}

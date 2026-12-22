@@ -86,4 +86,34 @@ func TestCommandRouterValidationAndWatchCallback(t *testing.T) {
 	if len(added) != 1 {
 		t.Fatalf("expected hook not called for duplicate symbol, got %+v", added)
 	}
+
+	// Resting limit orders must be auto-canceled on /watch del, /auto off, and /mode alert
+	_, _ = paper.UpsertLimitOrder(context.Background(), execution.LimitOrder{
+		Symbol:       "SOLUSDT",
+		Strategy:     "DAILY_LIMIT_TIER2",
+		Side:         "SELL",
+		PositionSide: "SHORT",
+		Price:        200,
+		NotionalUSDT: 400,
+	}, cfgMgr.Get())
+	if len(paper.OpenLimitOrders()) != 1 {
+		t.Fatalf("expected 1 resting limit")
+	}
+	_ = router.Handle(context.Background(), "/watch del SOLUSDT")
+	if len(paper.OpenLimitOrders()) != 0 {
+		t.Fatalf("expected /watch del to cancel resting DAILY_LIMIT_TIER2 order")
+	}
+
+	_, _ = paper.UpsertLimitOrder(context.Background(), execution.LimitOrder{
+		Symbol:       "ETHUSDT",
+		Strategy:     "ETH_MANUAL_LIMIT",
+		Side:         "SELL",
+		PositionSide: "SHORT",
+		Price:        2500,
+		NotionalUSDT: 5000,
+	}, cfgMgr.Get())
+	_ = router.Handle(context.Background(), "/auto off")
+	if len(paper.OpenLimitOrders()) != 0 {
+		t.Fatalf("expected /auto off to cancel all resting limit orders")
+	}
 }

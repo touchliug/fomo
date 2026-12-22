@@ -13,15 +13,15 @@ import (
 
 // DailyVolumeDropEngine detects 5m high-volume breakdown drops on Daily Watchlist symbols -> market SHORT.
 type DailyVolumeDropEngine struct {
-	mu           sync.Mutex
-	lastAlertMap map[string]time.Time
-	srCache      *indicator.SRCache
+	mu         sync.Mutex
+	last5mOpen map[string]time.Time
+	srCache    *indicator.SRCache
 }
 
 func NewDailyVolumeDropEngine() *DailyVolumeDropEngine {
 	return &DailyVolumeDropEngine{
-		lastAlertMap: make(map[string]time.Time),
-		srCache:      indicator.NewSRCache(),
+		last5mOpen: make(map[string]time.Time),
+		srCache:    indicator.NewSRCache(),
 	}
 }
 
@@ -37,8 +37,16 @@ func (d *DailyVolumeDropEngine) Evaluate(snap market.Snapshot, cfg config.Config
 		return nil
 	}
 
-	// Only evaluate when a new 5m candle has just closed (last 1m closed finishes the 5m bucket).
+	// Evaluate each closed 5m candle exactly once by OpenTime (avoids stale re-eval and 5m clock-jitter drops).
 	cur5m := snap.Closed5m[len(snap.Closed5m)-1]
+	d.mu.Lock()
+	if prev, ok := d.last5mOpen[snap.Symbol]; ok && prev.Equal(cur5m.OpenTime) {
+		d.mu.Unlock()
+		return nil
+	}
+	d.last5mOpen[snap.Symbol] = cur5m.OpenTime
+	d.mu.Unlock()
+
 	if cur5m.Open <= 0 || cur5m.Close >= cur5m.Open {
 		return nil
 	}
@@ -92,13 +100,6 @@ func (d *DailyVolumeDropEngine) Evaluate(snap market.Snapshot, cfg config.Config
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	d.mu.Lock()
-	if prev, ok := d.lastAlertMap[snap.Symbol]; ok && now.Sub(prev) < 5*time.Minute {
-		d.mu.Unlock()
-		return nil
-	}
-	d.lastAlertMap[snap.Symbol] = now
-	d.mu.Unlock()
 
 	reasons := []string{
 		fmt.Sprintf("5m 放量 %.2fx (均量20) · 阴线实体跌幅 %.2f%%", volMult, bodyDropPct),

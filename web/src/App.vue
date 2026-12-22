@@ -32,7 +32,8 @@ const formEthLimitQty = ref('')
 const newWatchSym = ref('')
 const rawCommand = ref('/status')
 const commandOutput = ref('')
-const formSynced = ref(false)
+const apiToken = ref(localStorage.getItem('fomo_api_token') || '')
+let lastConfigSig = ''
 
 // Live mode 2-step confirm modal
 const liveModal = ref({ show: false, prompt: '', code: '' })
@@ -70,15 +71,41 @@ async function fetchAll() {
     connError.value = ''
     lastSync.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
 
-    if (!formSynced.value && status.value?.config) {
-      syncFormFromConfig(status.value.config)
-      formSynced.value = true
+    if (status.value?.config) {
+      const sig = configSignature(status.value.config)
+      const editingInput = document.activeElement && document.activeElement.tagName === 'INPUT'
+      if (sig !== lastConfigSig && !editingInput) {
+        syncFormFromConfig(status.value.config)
+        lastConfigSig = sig
+      }
     }
   } catch (e) {
     connError.value = e.message || '连接后端失败'
   } finally {
     loading.value = false
   }
+}
+
+function configSignature(cfg) {
+  return JSON.stringify([
+    cfg.trading?.stop_loss_pct,
+    cfg.trading?.take_profit_pct,
+    cfg.trading?.pin?.tier1_order_usdt,
+    cfg.trading?.pin?.tier2_order_usdt,
+    cfg.trading?.pin?.max_negative_stars,
+    cfg.risk?.max_single_order_usdt,
+    cfg.trading?.daily_watchlist?.auto_limit_rise_pct,
+    cfg.trading?.daily_watchlist?.volume_drop_order_usdt,
+    cfg.trading?.eth?.unilateral_spread_usdt,
+    cfg.trading?.eth?.order_qty_eth,
+    cfg.trading?.eth?.manual_close_rise_spread_usdt,
+    cfg.trading?.eth?.manual_close_limit_qty_eth,
+  ])
+}
+
+function saveApiToken() {
+  localStorage.setItem('fomo_api_token', apiToken.value.trim())
+  showToast(apiToken.value.trim() ? '已保存本地 API Token' : '已清除本地 API Token')
 }
 
 function syncFormFromConfig(cfg) {
@@ -100,9 +127,13 @@ async function sendCommand(cmd, silent = false) {
   const text = cmd.trim()
   if (!text) return ''
   try {
+    const headers = { 'Content-Type': 'application/json' }
+    if (apiToken.value.trim()) {
+      headers['X-API-Token'] = apiToken.value.trim()
+    }
     const res = await fetch('/api/command', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ command: text }),
     })
     const data = await res.json()
@@ -714,6 +745,14 @@ onUnmounted(() => {
             <div class="form-inputs">
               <input v-model="formMaxOrder" type="number" step="100" />
               <button @click="sendCommand(`/set maxorder ${formMaxOrder}`)">应用</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>API Token (可选，仅存本机浏览器)</label>
+            <div class="form-inputs">
+              <input v-model="apiToken" type="password" placeholder="留空表示免密" style="width: 120px; text-align: left;" />
+              <button @click="saveApiToken">保存</button>
             </div>
           </div>
         </div>

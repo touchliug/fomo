@@ -71,6 +71,10 @@ func TestHighPriceCoinThresholdAndFalseBreakoutPlusStar(t *testing.T) {
 	if math.Abs(sig.Cur1mBodyPct-1.286) > 0.02 {
 		t.Fatalf("expected directional excursion pct ~1.286%%, got %.4f%%", sig.Cur1mBodyPct)
 	}
+	// Default HighPriceAlertOnly=true prevents 1.28% high-price coin alert from auto-ordering
+	if sig.OrderEligible || sig.PauseReason == "" {
+		t.Fatalf("expected high-price 1.28%% alert to be alert-only (OrderEligible=false), got eligible=%v pause=%q", sig.OrderEligible, sig.PauseReason)
+	}
 }
 
 func TestDailyVolumeDropShort(t *testing.T) {
@@ -110,6 +114,37 @@ func TestDailyVolumeDropShort(t *testing.T) {
 	}, cfg, true)
 	if len(sigs) != 1 || sigs[0].Type != SignalDailyVolDropShort || sigs[0].Side != "SELL" || !sigs[0].OrderEligible {
 		t.Fatalf("expected eligible DailyVolDropShort signal, got %+v", sigs)
+	}
+
+	// Re-evaluating the exact same closed 5m bar 1m later must NOT re-trigger
+	if dup := eng.Evaluate(market.Snapshot{
+		Symbol:          "AGTUSDT",
+		Price:           0.97,
+		EventTime:       now.Add(time.Minute),
+		History20dReady: true,
+		Closed5m:        closed5m,
+	}, cfg, true); len(dup) != 0 {
+		t.Fatalf("expected no duplicate trigger on same 5m bar, got %+v", dup)
+	}
+
+	// A new consecutive closed 5m bar (even 4m59s later) MUST trigger
+	closed5m = append(closed5m, market.Candle{
+		OpenTime: now,
+		Open:     0.97,
+		High:     0.97,
+		Low:      0.93,
+		Close:    0.94,
+		Volume:   5000,
+		Closed:   true,
+	})
+	if next := eng.Evaluate(market.Snapshot{
+		Symbol:          "AGTUSDT",
+		Price:           0.94,
+		EventTime:       now.Add(4*time.Minute + 59*time.Second),
+		History20dReady: true,
+		Closed5m:        closed5m,
+	}, cfg, true); len(next) != 1 {
+		t.Fatalf("expected consecutive 5m bar to trigger, got %+v", next)
 	}
 }
 

@@ -227,6 +227,9 @@ func (a *AuxiliaryEngine) evalStep3m(snap market.Snapshot, now time.Time) (Signa
 	// Confirm condition: >= 6 bars (18m = 3 x 6m steps), monotonic step closes, net move >= 0.30%, efficiency >= 10%, M7 adherence >= 80%
 	if totalSince >= 6 && n >= 6 && adherePct >= 80.0 {
 		win := bars[n-6:]
+		if win[0].Open <= 0 {
+			return Signal{}, false
+		}
 		step1 := win[1].Close
 		step2 := win[3].Close
 		step3 := win[5].Close

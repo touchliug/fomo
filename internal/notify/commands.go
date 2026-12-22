@@ -71,7 +71,7 @@ func (r *CommandRouter) Handle(ctx context.Context, raw string) string {
 	case "/status":
 		return r.handleStatus()
 	case "/auto":
-		return r.handleAuto(args)
+		return r.handleAuto(ctx, args)
 	case "/mode":
 		return r.handleMode(ctx, args)
 	case "/set":
@@ -79,7 +79,7 @@ func (r *CommandRouter) Handle(ctx context.Context, raw string) string {
 	case "/watchlist":
 		return r.handleWatchlist()
 	case "/watch":
-		return r.handleWatch(args)
+		return r.handleWatch(ctx, args)
 	case "/positions", "/pos":
 		return r.handlePositions()
 	case "/limits":
@@ -151,7 +151,7 @@ func (r *CommandRouter) handleStatus() string {
 	)
 }
 
-func (r *CommandRouter) handleAuto(args []string) string {
+func (r *CommandRouter) handleAuto(ctx context.Context, args []string) string {
 	if len(args) == 0 {
 		return "用法: /auto on 或 /auto off"
 	}
@@ -166,7 +166,13 @@ func (r *CommandRouter) handleAuto(args []string) string {
 	if err != nil {
 		return "更新失败: " + err.Error()
 	}
-	return "✅ 已同步服务器配置\n" + cfg.SummaryLine()
+	extra := ""
+	if !enabled {
+		if n := r.activeExecutor().CancelAllLimits(ctx); n > 0 {
+			extra = fmt.Sprintf("\n已自动撤销 %d 笔活跃移动限价挂单", n)
+		}
+	}
+	return "✅ 已同步服务器配置\n" + cfg.SummaryLine() + extra
 }
 
 func (r *CommandRouter) handleMode(ctx context.Context, args []string) string {
@@ -177,6 +183,7 @@ func (r *CommandRouter) handleMode(ctx context.Context, args []string) string {
 	if m == config.ModeLive {
 		return r.handleModeLive(ctx, args[1:])
 	}
+	prevExec := r.activeExecutor()
 	cfg, err := r.cfgMgr.Update(func(c *config.Config) error {
 		c.RunMode = m
 		return nil
@@ -184,7 +191,13 @@ func (r *CommandRouter) handleMode(ctx context.Context, args []string) string {
 	if err != nil {
 		return "切换失败: " + err.Error()
 	}
-	return "✅ 模式已切换并同步\n" + cfg.SummaryLine()
+	extra := ""
+	if m == config.ModeAlert {
+		if n := prevExec.CancelAllLimits(ctx); n > 0 {
+			extra = fmt.Sprintf("\n已自动撤销 %d 笔活跃移动限价挂单", n)
+		}
+	}
+	return "✅ 模式已切换并同步\n" + cfg.SummaryLine() + extra
 }
 
 func (r *CommandRouter) handleModeLive(ctx context.Context, subArgs []string) string {
@@ -399,7 +412,7 @@ func (r *CommandRouter) handleWatchlist() string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (r *CommandRouter) handleWatch(args []string) string {
+func (r *CommandRouter) handleWatch(ctx context.Context, args []string) string {
 	if len(args) < 2 {
 		return "用法: /watch add <SYMBOL> 或 /watch del <SYMBOL>"
 	}
@@ -409,6 +422,7 @@ func (r *CommandRouter) handleWatch(args []string) string {
 		sym += "USDT"
 	}
 	added := false
+	removed := false
 	_, err := r.cfgMgr.Update(func(c *config.Config) error {
 		cur := c.Trading.DailyWatchlist.Symbols
 		switch op {
@@ -425,6 +439,8 @@ func (r *CommandRouter) handleWatch(args []string) string {
 			for _, s := range cur {
 				if s != sym {
 					next = append(next, s)
+				} else {
+					removed = true
 				}
 			}
 			c.Trading.DailyWatchlist.Symbols = next
@@ -438,6 +454,9 @@ func (r *CommandRouter) handleWatch(args []string) string {
 	}
 	if added && r.onWatchAdded != nil {
 		r.onWatchAdded(sym)
+	}
+	if removed {
+		_ = r.activeExecutor().CancelLimitOrder(ctx, sym, "DAILY_LIMIT_TIER2")
 	}
 	return "✅ 名单已更新\n" + r.handleWatchlist()
 }

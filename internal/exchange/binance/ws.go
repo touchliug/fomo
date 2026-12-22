@@ -60,6 +60,7 @@ type WSManager struct {
 
 	mu         sync.Mutex
 	runCtx     context.Context
+	stopping   bool
 	subscribed map[string]bool
 	shards     []*wsShard
 	wg         sync.WaitGroup
@@ -83,7 +84,15 @@ func NewWSManager(wsBaseURL, proxyURL string, maxStreamsPerConn int, handler WSH
 func (m *WSManager) Run(ctx context.Context, symbols []string) {
 	m.mu.Lock()
 	m.runCtx = ctx
+	m.stopping = false
 	m.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		m.mu.Lock()
+		m.stopping = true
+		m.mu.Unlock()
+	}()
 
 	// 1. All-market miniTicker stream
 	miniShard := &wsShard{
@@ -106,6 +115,10 @@ func (m *WSManager) Run(ctx context.Context, symbols []string) {
 // SubscribeSymbols dynamically subscribes additional symbols to <symbol>@kline_1m without restarting WSManager.
 func (m *WSManager) SubscribeSymbols(symbols ...string) {
 	m.mu.Lock()
+	if m.stopping || (m.runCtx != nil && m.runCtx.Err() != nil) {
+		m.mu.Unlock()
+		return
+	}
 	var toAdd []string
 	for _, s := range symbols {
 		sym := strings.ToUpper(strings.TrimSpace(s))
