@@ -1,5 +1,12 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import LoginView from './LoginView.vue'
+
+// Auth state
+const authChecked = ref(false)
+const authEnabled = ref(true)
+const authenticated = ref(false)
+const currentUser = ref('')
 
 const status = ref(null)
 const positions = ref([])
@@ -51,8 +58,60 @@ function showToast(text, error = false) {
   }, 4500)
 }
 
+async function checkAuth() {
+  try {
+    const res = await fetch('/api/auth/me')
+    if (res.ok) {
+      const data = await res.json()
+      authEnabled.value = Boolean(data.auth_enabled)
+      authenticated.value = Boolean(data.authenticated)
+      currentUser.value = data.username || ''
+    }
+  } catch {
+    // Keep login screen or show connection banner
+  } finally {
+    authChecked.value = true
+  }
+}
+
+async function onLoggedIn(user) {
+  authenticated.value = true
+  currentUser.value = user
+  lastConfigSig = ''
+  await fetchAll()
+  startPolling()
+}
+
+async function logout() {
+  stopPolling()
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' })
+  } catch {
+    // ignore
+  }
+  authenticated.value = false
+  currentUser.value = ''
+  status.value = null
+  positions.value = []
+  limits.value = []
+  signals.value = []
+  orders.value = []
+}
+
+function startPolling() {
+  stopPolling()
+  pollTimer = setInterval(() => {
+    if (autoRefresh.value && authenticated.value) fetchAll()
+  }, 3000)
+}
+
+function stopPolling() {
+  clearInterval(pollTimer)
+  pollTimer = null
+}
+
 async function fetchAll() {
-  if (loading.value) return
+  if (loading.value || !authenticated.value) return
   loading.value = true
   try {
     const [stRes, posRes, limRes, sigRes, ordRes] = await Promise.all([
@@ -62,6 +121,11 @@ async function fetchAll() {
       fetch('/api/signals?limit=100'),
       fetch('/api/orders?limit=100'),
     ])
+    if (stRes.status === 401) {
+      authenticated.value = false
+      stopPolling()
+      return
+    }
     if (!stRes.ok) throw new Error(`HTTP ${stRes.status}`)
     status.value = await stRes.json()
     positions.value = (await posRes.json()) || []
@@ -137,6 +201,12 @@ async function sendCommand(cmd, silent = false) {
       body: JSON.stringify({ command: text }),
     })
     const data = await res.json()
+    if (res.status === 401) {
+      authenticated.value = false
+      stopPolling()
+      showToast('登录已过期，请重新登录', true)
+      return ''
+    }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
     commandOutput.value = data.reply || '已执行'
     if (!silent) showToast(data.reply || '已执行')
@@ -294,21 +364,26 @@ async function addWatchSymbol() {
   newWatchSym.value = ''
 }
 
-onMounted(() => {
-  fetchAll()
-  pollTimer = setInterval(() => {
-    if (autoRefresh.value) fetchAll()
-  }, 3000)
+onMounted(async () => {
+  await checkAuth()
+  if (authenticated.value) {
+    await fetchAll()
+    startPolling()
+  }
 })
 
 onUnmounted(() => {
-  clearInterval(pollTimer)
+  stopPolling()
   clearTimeout(toastTimer)
 })
 </script>
 
 <template>
-  <div class="app-shell">
+  <div v-if="!authChecked" class="login-page">
+    <div class="muted">正在加载 FOMO 控制台...</div>
+  </div>
+  <LoginView v-else-if="authEnabled && !authenticated" @logged-in="onLoggedIn" />
+  <div v-else class="app-shell">
     <!-- Top Header -->
     <header class="topbar">
       <div class="brand">
@@ -354,6 +429,10 @@ onUnmounted(() => {
           {{ autoRefresh ? '⏸ 暂停刷新' : '▶ 自动刷新' }}
         </button>
         <button @click="fetchAll" :disabled="loading">刷新</button>
+        <template v-if="authEnabled">
+          <span class="user-pill">👤 {{ currentUser || 'admin' }}</span>
+          <button class="ghost" @click="logout" title="退出当前登录">退出</button>
+        </template>
       </div>
     </header>
 

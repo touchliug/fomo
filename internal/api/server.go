@@ -32,16 +32,18 @@ type Server struct {
 	execProvider func() execution.Executor
 	store        *store.Store
 	router       *notify.CommandRouter
+	sessions     *sessionManager
 }
 
 func NewServer(addr string, cfgMgr *config.Manager, hub *market.Hub, paper *execution.PaperExecutor, st *store.Store, router *notify.CommandRouter) *Server {
 	return &Server{
-		addr:   addr,
-		cfgMgr: cfgMgr,
-		hub:    hub,
-		paper:  paper,
-		store:  st,
-		router: router,
+		addr:     addr,
+		cfgMgr:   cfgMgr,
+		hub:      hub,
+		paper:    paper,
+		store:    st,
+		router:   router,
+		sessions: newSessionManager(),
 	}
 }
 
@@ -60,12 +62,16 @@ func (s *Server) activeExec() execution.Executor {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/status", s.handleStatus)
-	mux.HandleFunc("GET /api/positions", s.handlePositions)
-	mux.HandleFunc("GET /api/limits", s.handleLimits)
-	mux.HandleFunc("GET /api/signals", s.handleSignals)
-	mux.HandleFunc("GET /api/orders", s.handleOrders)
-	mux.HandleFunc("POST /api/command", s.handleCommand)
+	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+
+	mux.HandleFunc("GET /api/status", s.requireAuth(s.handleStatus))
+	mux.HandleFunc("GET /api/positions", s.requireAuth(s.handlePositions))
+	mux.HandleFunc("GET /api/limits", s.requireAuth(s.handleLimits))
+	mux.HandleFunc("GET /api/signals", s.requireAuth(s.handleSignals))
+	mux.HandleFunc("GET /api/orders", s.requireAuth(s.handleOrders))
+	mux.HandleFunc("POST /api/command", s.requireAuth(s.handleCommand))
 
 	if distFS, err := web.DistFS(); err == nil {
 		fileSrv := http.FileServer(http.FS(distFS))
@@ -219,9 +225,9 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Optional bearer/header token check when api.auth_token is configured.
-	if token := strings.TrimSpace(s.cfgMgr.Get().API.AuthToken); token != "" {
-		if !matchAuthToken(r, token) {
+	// Optional bearer/header token check when auth_enabled=false but api.auth_token is configured.
+	if cfg := s.cfgMgr.Get().API; !cfg.AuthEnabled {
+		if token := strings.TrimSpace(cfg.AuthToken); token != "" && !matchAuthToken(r, token) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}

@@ -109,7 +109,10 @@ notify:
 api:
   enabled: true
   listen_addr: "127.0.0.1:8080"
-  auth_token: ""                  # 可选：暴露公网/局域网时建议设置（可用环境变量 FOMO_API_TOKEN 覆盖）
+  auth_enabled: true              # 开启 Web 登录鉴权（建议保持开启）
+  username: "admin"               # Web 登录用户名（可用环境变量 FOMO_WEB_USER 覆盖）
+  password: "fomo123456"          # Web 登录密码（上线前请修改，可用环境变量 FOMO_WEB_PASS 覆盖）
+  auth_token: ""                  # 可选：脚本免登录访问令牌（可用环境变量 FOMO_API_TOKEN 覆盖）
 
 storage:
   sqlite_path: "data/fomo.db"

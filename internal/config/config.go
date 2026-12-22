@@ -145,9 +145,12 @@ type WeComConfig struct {
 }
 
 type APIConfig struct {
-	Enabled    bool   `yaml:"enabled" json:"enabled"`
-	ListenAddr string `yaml:"listen_addr" json:"listen_addr"`
-	AuthToken  string `yaml:"auth_token" json:"-"`
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	ListenAddr  string `yaml:"listen_addr" json:"listen_addr"`
+	AuthEnabled bool   `yaml:"auth_enabled" json:"auth_enabled"`
+	Username    string `yaml:"username" json:"username"`
+	Password    string `yaml:"password" json:"-"`
+	AuthToken   string `yaml:"auth_token" json:"-"`
 }
 
 type StorageConfig struct {
@@ -230,8 +233,11 @@ func DefaultConfig() Config {
 			Console: true,
 		},
 		API: APIConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:8080",
+			Enabled:     true,
+			ListenAddr:  "127.0.0.1:8080",
+			AuthEnabled: true,
+			Username:    "admin",
+			Password:    "fomo123456",
 		},
 		Storage: StorageConfig{
 			SQLitePath: "data/fomo.db",
@@ -285,6 +291,12 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("FOMO_API_TOKEN"); v != "" {
 		cfg.API.AuthToken = v
 	}
+	if v := os.Getenv("FOMO_WEB_USER"); v != "" {
+		cfg.API.Username = v
+	}
+	if v := os.Getenv("FOMO_WEB_PASS"); v != "" {
+		cfg.API.Password = v
+	}
 }
 
 func normalize(cfg *Config) {
@@ -334,6 +346,12 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Risk.PaperMakerFeeBps < 0 {
 		cfg.Risk.PaperMakerFeeBps = 2.0
+	}
+	if strings.TrimSpace(cfg.API.Username) == "" {
+		cfg.API.Username = "admin"
+	}
+	if cfg.API.Password == "" {
+		cfg.API.Password = "fomo123456"
 	}
 	if cfg.Notify.Telegram.ProxyURL == "" {
 		cfg.Notify.Telegram.ProxyURL = cfg.Exchange.ProxyURL
