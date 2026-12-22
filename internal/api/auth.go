@@ -116,6 +116,14 @@ func (m *sessionManager) recordFailure(ip string) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Opportunistically prune expired failure entries to prevent unbounded memory growth.
+	if len(m.failures) > 256 {
+		for k, v := range m.failures {
+			if now.After(v.lockedUntil) && now.Sub(v.windowStart) > lockoutDuration*2 {
+				delete(m.failures, k)
+			}
+		}
+	}
 	fe, ok := m.failures[ip]
 	if !ok || now.Sub(fe.windowStart) > lockoutDuration {
 		fe = &failEntry{windowStart: now}
@@ -143,9 +151,22 @@ func constantTimeEqual(a, b string) bool {
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	// Trust X-Forwarded-For only when behind a local reverse proxy on loopback.
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			if first, _, ok := strings.Cut(xff, ","); ok {
+				return strings.TrimSpace(first)
+			}
+			return xff
+		}
 	}
 	return host
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
@@ -205,6 +226,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -235,6 +257,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
@@ -257,6 +280,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})

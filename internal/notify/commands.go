@@ -19,14 +19,16 @@ import (
 type CommandRouter struct {
 	cfgMgr       *config.Manager
 	hub          *market.Hub
-	paper        *execution.PaperExecutor
-	live         *execution.LiveExecutor
-	store        *store.Store
-	onWatchAdded func(symbol string)
+	paper         *execution.PaperExecutor
+	live          *execution.LiveExecutor
+	store         *store.Store
+	onWatchAdded  func(symbol string)
+	intelStatusFn func() string
 
-	confirmMu     sync.Mutex
-	liveCode      string
-	liveCodeUntil time.Time
+	confirmMu        sync.Mutex
+	liveCode         string
+	liveCodeUntil    time.Time
+	liveCodeFailures int
 }
 
 func NewCommandRouter(cfgMgr *config.Manager, hub *market.Hub, paper *execution.PaperExecutor, st *store.Store) *CommandRouter {
@@ -45,6 +47,11 @@ func (r *CommandRouter) SetLiveExecutor(live *execution.LiveExecutor) {
 // SetOnWatchAdded registers a hook called when a new symbol is added to the daily watchlist.
 func (r *CommandRouter) SetOnWatchAdded(fn func(symbol string)) {
 	r.onWatchAdded = fn
+}
+
+// SetIntelStatusProvider registers a formatter returning upcoming macro calendar & BSC watcher summary.
+func (r *CommandRouter) SetIntelStatusProvider(fn func() string) {
+	r.intelStatusFn = fn
 }
 
 func (r *CommandRouter) activeExecutor() execution.Executor {
@@ -92,6 +99,10 @@ func (r *CommandRouter) Handle(ctx context.Context, raw string) string {
 		return r.handleClose(ctx, args)
 	case "/closeall":
 		return r.handleCloseAll(ctx)
+	case "/report":
+		return r.handleReport(args)
+	case "/intel":
+		return r.handleIntel()
 	default:
 		return fmt.Sprintf("未知指令 %s，发送 /help 查看可用命令。", cmd)
 	}
@@ -105,6 +116,10 @@ FOMO 控制台指令:
 /mode alert|paper|live           切换模式 (切入 live 需二次确认)
 /set sl <pct>                    设置默认止损百分比 (如 /set sl 2.5)
 /set tp <pct>                    设置固定止盈百分比 (0=手动平仓)
+/set trail <pct> [act_pct]       设置移动止盈回撤%及盈利激活% (0=关闭)
+/set hold <minutes>              设置非手动仓位最大持仓时长分钟数 (0=不限)
+/set tip <0..1>                  设置接针针尖回落确认门槛 (如 0.85, 0=关闭)
+/set funding <pct>               设置极端不利资金费率过滤阈值% (如 0.5, 0=关闭)
 /set pin <u1> <u2>               设置接针两档金额 (如 /set pin 200 400)
 /set neg <n>                     设置负星放行门槛 (如 /set neg -1)
 /set maxorder <usdt>             设置单笔下单金额硬上限 (0=不限)
@@ -113,6 +128,13 @@ FOMO 控制台指令:
 /set eth <spread> <qty>          设置ETH 5m单边价差与数量
 /set eth_on on|off               开关ETH 5m单边价差逆势接针
 /set eth_limit on|off [sp] [qty] 开关ETH手动平仓移动挂单及价差/数量
+/set pierce on|off               开关10m BOLL刺穿自动接针
+/set autopool on|off             开关日K名单自动选币入池
+/set calendar on|off             开关宏观财经日历L3避险熔断
+/set bsc on|off                  开关BSC链上大额充币监控
+/set report on|off               开关每日/每周复盘战报推送
+/report [daily|weekly|all]       查看分策略胜率与盈亏复盘报表
+/intel                           查看宏观财经日历与链上异动状态
 /watchlist                       查看日K监控名单
 /watch add|del <SYM>             增删日K监控币种 (自动动态订阅+预热)
 /positions                       查看当前持仓及浮动盈亏
@@ -183,6 +205,7 @@ func (r *CommandRouter) handleMode(ctx context.Context, args []string) string {
 	if m == config.ModeLive {
 		return r.handleModeLive(ctx, args[1:])
 	}
+	prevMode := r.cfgMgr.Get().RunMode
 	prevExec := r.activeExecutor()
 	cfg, err := r.cfgMgr.Update(func(c *config.Config) error {
 		c.RunMode = m
@@ -192,9 +215,11 @@ func (r *CommandRouter) handleMode(ctx context.Context, args []string) string {
 		return "切换失败: " + err.Error()
 	}
 	extra := ""
-	if m == config.ModeAlert {
+	// Always cancel resting moving limit orders on the previous executor when switching modes
+	// so LIVE exchange orders are never left orphaned after switching back to PAPER or ALERT.
+	if prevMode != m {
 		if n := prevExec.CancelAllLimits(ctx); n > 0 {
-			extra = fmt.Sprintf("\n已自动撤销 %d 笔活跃移动限价挂单", n)
+			extra = fmt.Sprintf("\n已自动撤销旧模式 (%s) 的 %d 笔活跃移动限价挂单", strings.ToUpper(string(prevMode)), n)
 		}
 	}
 	return "✅ 模式已切换并同步\n" + cfg.SummaryLine() + extra
@@ -212,6 +237,13 @@ func (r *CommandRouter) handleModeLive(ctx context.Context, subArgs []string) st
 		valid := r.liveCode != "" && time.Now().Before(r.liveCodeUntil) && code == r.liveCode
 		if valid {
 			r.liveCode = ""
+			r.liveCodeFailures = 0
+		} else if r.liveCode != "" {
+			r.liveCodeFailures++
+			if r.liveCodeFailures >= 3 {
+				r.liveCode = ""
+				r.liveCodeFailures = 0
+			}
 		}
 		r.confirmMu.Unlock()
 		if !valid {
@@ -221,12 +253,17 @@ func (r *CommandRouter) handleModeLive(ctx context.Context, subArgs []string) st
 		if err != nil {
 			return "❌ 实盘前置校验失败: " + err.Error()
 		}
+		prevMode := r.cfgMgr.Get().RunMode
+		prevExec := r.activeExecutor()
 		cfg, err := r.cfgMgr.Update(func(c *config.Config) error {
 			c.RunMode = config.ModeLive
 			return nil
 		})
 		if err != nil {
 			return "切换失败: " + err.Error()
+		}
+		if prevMode != config.ModeLive && prevExec != nil {
+			prevExec.CancelAllLimits(ctx)
 		}
 		return fmt.Sprintf("🔴 已切入 LIVE 实盘模式（双向持仓已验证）\nUSDT 钱包余额: %.2f | 可用: %.2f\n%s", wallet, avail, cfg.SummaryLine())
 	}
@@ -243,6 +280,7 @@ func (r *CommandRouter) handleModeLive(ctx context.Context, subArgs []string) st
 	r.confirmMu.Lock()
 	r.liveCode = code
 	r.liveCodeUntil = time.Now().Add(60 * time.Second)
+	r.liveCodeFailures = 0
 	r.confirmMu.Unlock()
 
 	cfg := r.cfgMgr.Get()
@@ -274,6 +312,67 @@ func (r *CommandRouter) handleSet(ctx context.Context, args []string) string {
 				return err
 			}
 			c.Trading.TakeProfitPct = v
+		case "trail":
+			v, err := strconv.ParseFloat(args[1], 64)
+			if err != nil {
+				return err
+			}
+			c.Trading.TrailingStopPct = v
+			if len(args) >= 3 {
+				act, err := strconv.ParseFloat(args[2], 64)
+				if err != nil {
+					return err
+				}
+				c.Trading.TrailingActivationPct = act
+			}
+		case "hold":
+			v, err := strconv.Atoi(args[1])
+			if err != nil {
+				return err
+			}
+			c.Trading.MaxHoldMinutes = v
+		case "tip":
+			v, err := strconv.ParseFloat(args[1], 64)
+			if err != nil {
+				return err
+			}
+			c.Trading.Pin.MaxPinTipPosForOrder = v
+		case "funding":
+			v, err := strconv.ParseFloat(args[1], 64)
+			if err != nil {
+				return err
+			}
+			c.Trading.Pin.MaxAdverseFundingRatePct = v
+		case "pierce":
+			on, ok := parseBoolArg(args[1])
+			if !ok {
+				return fmt.Errorf("用法: /set pierce on|off")
+			}
+			c.Trading.Pin.Boll10mPierceEnabled = on
+		case "autopool":
+			on, ok := parseBoolArg(args[1])
+			if !ok {
+				return fmt.Errorf("用法: /set autopool on|off")
+			}
+			c.Trading.DailyWatchlist.AutoPoolEnabled = on
+		case "calendar":
+			on, ok := parseBoolArg(args[1])
+			if !ok {
+				return fmt.Errorf("用法: /set calendar on|off")
+			}
+			c.Intel.Calendar.Enabled = on
+		case "bsc":
+			on, ok := parseBoolArg(args[1])
+			if !ok {
+				return fmt.Errorf("用法: /set bsc on|off")
+			}
+			c.Intel.BSC.Enabled = on
+		case "report":
+			on, ok := parseBoolArg(args[1])
+			if !ok {
+				return fmt.Errorf("用法: /set report on|off")
+			}
+			c.Notify.Report.DailyEnabled = on
 		case "pin":
 			if len(args) < 3 {
 				return fmt.Errorf("用法: /set pin <8-25%%金额> <25%%+金额>")
@@ -551,6 +650,46 @@ func (r *CommandRouter) handleCloseAll(ctx context.Context) string {
 		b.WriteString(execution.FormatCloseReceipt(rec))
 	}
 	return b.String()
+}
+
+func (r *CommandRouter) handleReport(args []string) string {
+	if r.store == nil {
+		return "数据库未启用，无法生成复盘报表。"
+	}
+	period := "daily"
+	if len(args) > 0 {
+		period = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	now := time.Now().UTC()
+	var since time.Time
+	var title string
+	switch period {
+	case "week", "weekly", "7d":
+		since = now.Add(-7 * 24 * time.Hour)
+		title = "周度复盘战报"
+	case "month", "30d":
+		since = now.Add(-30 * 24 * time.Hour)
+		title = "30日复盘战报"
+	case "all":
+		since = time.Unix(0, 0).UTC()
+		title = "历史累计复盘战报"
+	default:
+		since = now.Truncate(24 * time.Hour)
+		title = "今日复盘战报"
+	}
+	mode := string(r.cfgMgr.Get().RunMode)
+	rep, err := r.store.BuildAnalytics(since, mode)
+	if err != nil {
+		return "生成复盘报表失败: " + err.Error()
+	}
+	return store.FormatReportText(title, rep)
+}
+
+func (r *CommandRouter) handleIntel() string {
+	if r.intelStatusFn == nil {
+		return "情报模块未初始化。"
+	}
+	return r.intelStatusFn()
 }
 
 func parseBoolArg(s string) (bool, bool) {

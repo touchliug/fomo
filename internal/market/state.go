@@ -7,23 +7,41 @@ import (
 )
 
 type aggBuilder struct {
-	period  time.Duration
-	active  bool
-	current Candle
+	period      time.Duration
+	active      bool
+	current     Candle
+	barCount    int
+	lastBarOpen time.Time
 }
 
 func (a *aggBuilder) Add1m(c Candle) (Candle, bool) {
-	bucket := c.OpenTime.UTC().Truncate(a.period)
+	openUTC := c.OpenTime.UTC()
+	// Ignore duplicate or out-of-order 1m candles so replayed/retried bars never double-count volume.
+	if !a.lastBarOpen.IsZero() && !openUTC.After(a.lastBarOpen) {
+		return Candle{}, false
+	}
+	a.lastBarOpen = openUTC
+
+	expectedBars := int(a.period / time.Minute)
+	if expectedBars <= 0 {
+		expectedBars = 1
+	}
+
+	bucket := openUTC.Truncate(a.period)
 	bucketEnd := bucket.Add(a.period).Add(-time.Millisecond)
 
 	var completed Candle
 	var hasCompleted bool
 
 	if a.active && !a.current.OpenTime.Equal(bucket) {
-		completed = a.current
-		completed.Closed = true
-		hasCompleted = true
+		// Only emit the previous bucket if it received all expected 1m candles (avoid gap-corrupted bars).
+		if a.barCount == expectedBars {
+			completed = a.current
+			completed.Closed = true
+			hasCompleted = true
+		}
 		a.active = false
+		a.barCount = 0
 	}
 
 	if !a.active {
@@ -39,6 +57,7 @@ func (a *aggBuilder) Add1m(c Candle) (Candle, bool) {
 			Closed:      false,
 		}
 		a.active = true
+		a.barCount = 1
 	} else {
 		if c.High > a.current.High {
 			a.current.High = c.High
@@ -49,15 +68,19 @@ func (a *aggBuilder) Add1m(c Candle) (Candle, bool) {
 		a.current.Close = c.Close
 		a.current.Volume += c.Volume
 		a.current.QuoteVolume += c.QuoteVolume
+		a.barCount++
 	}
 
-	// If this 1m candle finishes the period bucket, close immediately.
-	nextMin := c.OpenTime.UTC().Add(time.Minute)
+	// If this 1m candle finishes the period bucket AND all constituent bars were present, close immediately.
+	nextMin := openUTC.Add(time.Minute)
 	if !nextMin.Before(bucket.Add(a.period)) {
-		completed = a.current
-		completed.Closed = true
-		hasCompleted = true
+		if a.barCount == expectedBars {
+			completed = a.current
+			completed.Closed = true
+			hasCompleted = true
+		}
 		a.active = false
+		a.barCount = 0
 	}
 	return completed, hasCompleted
 }
@@ -74,6 +97,8 @@ type symbolState struct {
 	lastMinOpenTime time.Time
 
 	todayOpen       float64
+	fundingRate     float64
+	hasFundingRate  bool
 	high20d         float64
 	low20d          float64
 	history20dReady bool
@@ -157,8 +182,10 @@ func (s *symbolState) snapshotLocked() Snapshot {
 		PrevMin24hHigh:  s.prevMin24hHigh,
 		PrevMin24hLow:   s.prevMin24hLow,
 		HasPrevMin24h:   s.hasPrevMin24h,
-		TodayOpen:       s.todayOpen,
-		High20d:         s.high20d,
+		TodayOpen:        s.todayOpen,
+		FundingRate:      s.fundingRate,
+		HasFundingRate:   s.hasFundingRate,
+		High20d:          s.high20d,
 		Low20d:          s.low20d,
 		History20dReady: s.history20dReady,
 		History30mReady: s.history30mReady,
@@ -282,7 +309,50 @@ func (h *Hub) UpdateTicker(t Ticker24h) {
 	}
 }
 
-// UpdateKline1m ingests a live or closed 1m kline and returns an updated Snapshot.
+// UpdateFundingRates stores latest perpetual funding rates from /fapi/v1/premiumIndex.
+func (h *Hub) UpdateFundingRates(rates map[string]float64) {
+	for sym, rate := range rates {
+		h.mu.RLock()
+		st, ok := h.states[sym]
+		h.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		st.mu.Lock()
+		st.fundingRate = rate
+		st.hasFundingRate = true
+		st.mu.Unlock()
+	}
+}
+
+// UpdateKline1mFast ingests a 1m kline and returns a zero-allocation FastTick summary.
+// Call Hub.Snapshot(symbol) only when a strategy trigger or bar close needs full history.
+func (h *Hub) UpdateKline1mFast(symbol string, c Candle, eventTime time.Time) FastTick {
+	now := time.Now()
+	h.mu.Lock()
+	if now.After(h.lastWSUpdate) {
+		h.lastWSUpdate = now
+	}
+	h.mu.Unlock()
+
+	st := h.getOrCreate(symbol)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	isNewMin := st.ingestKline1mLocked(c, eventTime, now)
+	prev1m, hasPrev := st.closed1m.Last()
+	return FastTick{
+		Symbol:          st.symbol,
+		Price:           st.lastPrice,
+		EventTime:       st.lastEventTime,
+		Current1m:       st.current1m,
+		Prev1m:          prev1m,
+		HasPrev1m:       hasPrev,
+		IsNewMinute:     isNewMin,
+		History20dReady: st.history20dReady,
+	}
+}
+
+// UpdateKline1m ingests a live or closed 1m kline and returns a full updated Snapshot.
 func (h *Hub) UpdateKline1m(symbol string, c Candle, eventTime time.Time) Snapshot {
 	now := time.Now()
 	h.mu.Lock()
@@ -294,9 +364,15 @@ func (h *Hub) UpdateKline1m(symbol string, c Candle, eventTime time.Time) Snapsh
 	st := h.getOrCreate(symbol)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.ingestKline1mLocked(c, eventTime, now)
+	return st.snapshotLocked()
+}
 
+func (st *symbolState) ingestKline1mLocked(c Candle, eventTime, now time.Time) bool {
+	isNewMinute := false
 	// When a new 1m candle opens, snapshot the pre-minute 24h High/Low.
 	if !st.lastMinOpenTime.Equal(c.OpenTime) {
+		isNewMinute = true
 		if st.ticker24h.HighPrice > 0 && st.ticker24h.LowPrice > 0 {
 			st.prevMin24hHigh = st.ticker24h.HighPrice
 			st.prevMin24hLow = st.ticker24h.LowPrice
@@ -368,8 +444,7 @@ func (h *Hub) UpdateKline1m(symbol string, c Candle, eventTime time.Time) Snapsh
 			st.closed30mVersion++
 		}
 	}
-
-	return st.snapshotLocked()
+	return isNewMinute
 }
 
 // Seed1d loads historical daily klines (including the current open daily candle at the end).

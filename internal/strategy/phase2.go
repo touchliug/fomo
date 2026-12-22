@@ -39,6 +39,11 @@ func (d *DailyVolumeDropEngine) Evaluate(snap market.Snapshot, cfg config.Config
 
 	// Evaluate each closed 5m candle exactly once by OpenTime (avoids stale re-eval and 5m clock-jitter drops).
 	cur5m := snap.Closed5m[len(snap.Closed5m)-1]
+	now := snap.EventTime
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
 	d.mu.Lock()
 	if prev, ok := d.last5mOpen[snap.Symbol]; ok && prev.Equal(cur5m.OpenTime) {
 		d.mu.Unlock()
@@ -47,12 +52,29 @@ func (d *DailyVolumeDropEngine) Evaluate(snap market.Snapshot, cfg config.Config
 	d.last5mOpen[snap.Symbol] = cur5m.OpenTime
 	d.mu.Unlock()
 
+	// Freshness guard: do NOT trigger on an older historical 5m bar right after startup/reconnect warmup.
+	barClose := cur5m.CloseTime
+	if barClose.IsZero() && !cur5m.OpenTime.IsZero() {
+		barClose = cur5m.OpenTime.Add(5 * time.Minute)
+	}
+	if !barClose.IsZero() && now.Sub(barClose) > 90*time.Second {
+		return nil
+	}
+
 	if cur5m.Open <= 0 || cur5m.Close >= cur5m.Open {
 		return nil
 	}
 	bodyDropPct := (cur5m.Open - cur5m.Close) / cur5m.Open * 100.0
 	if bodyDropPct < dw.VolumeDropMinBodyPct {
 		return nil
+	}
+	// Hammer / sell-climax filter: avoid chasing shorts into candles with long lower bounce wicks.
+	if dw.VolumeDropMaxLowerWickRatio > 0 && cur5m.Low > 0 {
+		body := cur5m.Open - cur5m.Close
+		lowerWick := cur5m.Close - cur5m.Low
+		if body > 0 && lowerWick > 0 && lowerWick/body > dw.VolumeDropMaxLowerWickRatio {
+			return nil
+		}
 	}
 
 	// Volume multiplier vs previous 20 closed 5m bars.
@@ -94,11 +116,6 @@ func (d *DailyVolumeDropEngine) Evaluate(snap market.Snapshot, cfg config.Config
 	}
 	if !brokePrevLow && !brokeSupport30m {
 		return nil
-	}
-
-	now := snap.EventTime
-	if now.IsZero() {
-		now = time.Now().UTC()
 	}
 
 	reasons := []string{
@@ -198,6 +215,11 @@ func (e *ETHSpreadEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Si
 	downSpread := winHigh - snap.Current1m.Low
 	span := winHigh - winLow
 
+	pauseReason := ""
+	if cfg.Risk.Require20dHistory && !snap.History20dReady {
+		pauseReason = "20日高低点历史不完整，等待完整历史数据"
+	}
+
 	var out []Signal
 
 	// Counter-trend SHORT on sharp 5m upward move when price is in upper 40% of window
@@ -219,8 +241,9 @@ func (e *ETHSpreadEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Si
 				BarOpen:            snap.Current1m.Open,
 				BarHigh:            winHigh,
 				BarLow:             winLow,
+				PauseReason:        pauseReason,
 				SuggestedOrderUSDT: notional,
-				OrderEligible:      true,
+				OrderEligible:      pauseReason == "",
 				Reasons: []string{
 					fmt.Sprintf("%dm 滑动窗口上涨价差 %.2f USDT >= 阈值 %.0f USDT (低 %s -> 高 %s)", winMin, upSpread, ethCfg.UnilateralSpreadUSDT, fmtPx(winLow), fmtPx(snap.Current1m.High)),
 					fmt.Sprintf("目标数量: %.2f ETH (约 %.0f USDT)", ethCfg.OrderQtyETH, notional),
@@ -248,8 +271,9 @@ func (e *ETHSpreadEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Si
 				BarOpen:            snap.Current1m.Open,
 				BarHigh:            winHigh,
 				BarLow:             winLow,
+				PauseReason:        pauseReason,
 				SuggestedOrderUSDT: notional,
-				OrderEligible:      true,
+				OrderEligible:      pauseReason == "",
 				Reasons: []string{
 					fmt.Sprintf("%dm 滑动窗口下跌价差 %.2f USDT >= 阈值 %.0f USDT (高 %s -> 低 %s)", winMin, downSpread, ethCfg.UnilateralSpreadUSDT, fmtPx(winHigh), fmtPx(snap.Current1m.Low)),
 					fmt.Sprintf("目标数量: %.2f ETH (约 %.0f USDT)", ethCfg.OrderQtyETH, notional),

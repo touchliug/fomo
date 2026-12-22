@@ -52,16 +52,20 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 	// 1. Upward spike -> SHORT candidate
 	if pinCfg.AllowShort {
 		amp1k := indicator.Pin1KUpAmp(cur)
-		if amp1k >= minAmp1K && e.allowAlert(snap.Symbol, SignalPin1KUp, now, pinCfg.AlertDebounceSeconds) {
+		if amp1k >= minAmp1K {
 			sig := e.buildPinSignal(snap, cfg, SignalPin1KUp, "[Pin 1K 上涨振幅警报]", "SELL", amp1k, false)
-			out = append(out, sig)
+			if e.allowAlert(snap.Symbol, SignalPin1KUp, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+				out = append(out, sig)
+			}
 		}
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KUpAmp(prev, cur)
-			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta && e.allowAlert(snap.Symbol, SignalPin2KUp, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KUp, "[Pin 2K 上涨振幅警报]", "SELL", amp2k, true)
-				out = append(out, sig)
+				if e.allowAlert(snap.Symbol, SignalPin2KUp, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+					out = append(out, sig)
+				}
 			}
 		}
 	}
@@ -69,28 +73,104 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 	// 2. Downward spike -> LONG candidate
 	if pinCfg.AllowLong {
 		amp1k := indicator.Pin1KDownAmp(cur)
-		if amp1k >= minAmp1K && e.allowAlert(snap.Symbol, SignalPin1KDown, now, pinCfg.AlertDebounceSeconds) {
+		if amp1k >= minAmp1K {
 			sig := e.buildPinSignal(snap, cfg, SignalPin1KDown, "[Pin 1K 下跌振幅警报]", "BUY", amp1k, false)
-			out = append(out, sig)
+			if e.allowAlert(snap.Symbol, SignalPin1KDown, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+				out = append(out, sig)
+			}
 		}
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KDownAmp(prev, cur)
-			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta && e.allowAlert(snap.Symbol, SignalPin2KDown, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+min2KDelta {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KDown, "[Pin 2K 下跌振幅警报]", "BUY", amp2k, true)
-				out = append(out, sig)
+				if e.allowAlert(snap.Symbol, SignalPin2KDown, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+					out = append(out, sig)
+				}
 			}
 		}
+	}
+
+	// 3. Optional 10m BOLL piercing auto-entry signal (phase2_design.md §1.3)
+	if pinCfg.Boll10mPierceEnabled && len(snap.Closed10m) >= 20 {
+		out = append(out, e.evalBoll10mPierce(snap, cfg, now)...)
 	}
 
 	return out
 }
 
-func (e *PinEngine) allowAlert(symbol string, stype SignalType, now time.Time, debounceSec int) bool {
+func (e *PinEngine) evalBoll10mPierce(snap market.Snapshot, cfg config.Config, now time.Time) []Signal {
+	pinCfg := cfg.Trading.Pin
+	cur := snap.Current1m
+	price := snap.Price
+	if cur.Open <= 0 || price <= 0 {
+		return nil
+	}
+	_, upper, lower, ok := indicator.Bollinger(snap.Closed10m, 20, 2.0)
+	if !ok {
+		return nil
+	}
+	width := upper - lower
+	if width <= 0 {
+		return nil
+	}
+	widthRatio := pinCfg.Boll10mPierceWidthRatio
+	if widthRatio <= 0 {
+		widthRatio = 0.50
+	}
+	minGain := pinCfg.Boll10mPierceMinGainPct
+	if pinCfg.HighPriceThreshold > 0 && price > pinCfg.HighPriceThreshold && pinCfg.Boll10mPierceHighPriceGainPct > 0 {
+		minGain = pinCfg.Boll10mPierceHighPriceGainPct
+	}
+	if minGain <= 0 {
+		minGain = 4.0
+	}
+
+	var out []Signal
+	// Upward pierce above 10m BOLL upper band -> SHORT candidate
+	if pinCfg.AllowShort && cur.High > upper {
+		pierceRatio := (cur.High - upper) / width
+		gainPct := indicator.Pin1KUpAmp(cur)
+		tip := indicator.PinTipPositionUp(cur, price)
+		if pierceRatio >= widthRatio && gainPct >= minGain && tip >= 0.55 {
+			sig := e.buildPinSignal(snap, cfg, SignalBoll10mPierceUp, "[10m BOLL 刺穿做空]", "SELL", gainPct, false)
+			sig.Reasons = append([]string{
+				fmt.Sprintf("1m 刺穿前10m BOLL上轨 %s 达宽度的 %.1f%% (门槛 %.0f%%)", fmtPx(upper), pierceRatio*100, widthRatio*100),
+			}, sig.Reasons...)
+			if e.allowAlert(snap.Symbol, SignalBoll10mPierceUp, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+				out = append(out, sig)
+			}
+		}
+	}
+	// Downward pierce below 10m BOLL lower band -> LONG candidate
+	if pinCfg.AllowLong && cur.Low > 0 && cur.Low < lower {
+		pierceRatio := (lower - cur.Low) / width
+		gainPct := indicator.Pin1KDownAmp(cur)
+		tip := indicator.PinTipPositionDown(cur, price)
+		if pierceRatio >= widthRatio && gainPct >= minGain && tip >= 0.55 {
+			sig := e.buildPinSignal(snap, cfg, SignalBoll10mPierceDown, "[10m BOLL 刺穿做多]", "BUY", gainPct, false)
+			sig.Reasons = append([]string{
+				fmt.Sprintf("1m 刺穿前10m BOLL下轨 %s 达宽度的 %.1f%% (门槛 %.0f%%)", fmtPx(lower), pierceRatio*100, widthRatio*100),
+			}, sig.Reasons...)
+			if e.allowAlert(snap.Symbol, SignalBoll10mPierceDown, sig.OrderEligible, now, pinCfg.AlertDebounceSeconds) {
+				out = append(out, sig)
+			}
+		}
+	}
+	return out
+}
+
+func (e *PinEngine) allowAlert(symbol string, stype SignalType, eligible bool, now time.Time, debounceSec int) bool {
 	if debounceSec <= 0 {
 		debounceSec = 30
 	}
-	key := symbol + ":" + string(stype)
+	// Separate debounce buckets for paused alerts vs order-eligible pullback confirmations so an early
+	// vertical-spike alert doesn't suppress the confirmed pullback entry 5-15s later.
+	bucket := "alert"
+	if eligible {
+		bucket = "order"
+	}
+	key := symbol + ":" + string(stype) + ":" + bucket
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if prev, ok := e.lastAlertMap[key]; ok && now.Sub(prev) < time.Duration(debounceSec)*time.Second {
@@ -119,6 +199,22 @@ func (e *PinEngine) buildPinSignal(
 		todayChg = (price - snap.TodayOpen) / snap.TodayOpen * 100.0
 	}
 
+	// For Pin 2K signals, compute composite 2K bar for PinTipPos, VolCenterPct, and Open/High/Low display.
+	refBar := cur
+	if is2K && len(snap.Closed1m) > 0 {
+		prev := snap.Closed1m[len(snap.Closed1m)-1]
+		refBar = market.Candle{
+			OpenTime:    prev.OpenTime,
+			CloseTime:   cur.CloseTime,
+			Open:        prev.Open,
+			High:        math.Max(prev.High, cur.High),
+			Low:         math.Min(prev.Low, cur.Low),
+			Close:       cur.Close,
+			Volume:      prev.Volume + cur.Volume,
+			QuoteVolume: prev.QuoteVolume + cur.QuoteVolume,
+		}
+	}
+
 	sig := Signal{
 		Timestamp:      snap.EventTime,
 		Symbol:         snap.Symbol,
@@ -131,24 +227,24 @@ func (e *PinEngine) buildPinSignal(
 		TodayChangePc:  todayChg,
 		Cur1mBodyPct:   indicator.Cur1mExcursionPct(cur, isShort),
 		Is2KComposite:  is2K,
-		VolCenterPct:   indicator.VolumeCenterPct(cur),
+		VolCenterPct:   indicator.VolumeCenterPct(refBar),
 		PrevMin24hHigh: snap.PrevMin24hHigh,
 		PrevMin24hLow:  snap.PrevMin24hLow,
 		High20d:        snap.High20d,
 		Low20d:         snap.Low20d,
 		Has20dHistory:  snap.History20dReady,
-		BarOpen:        cur.Open,
-		BarHigh:        cur.High,
-		BarLow:         cur.Low,
+		BarOpen:        refBar.Open,
+		BarHigh:        refBar.High,
+		BarLow:         refBar.Low,
 	}
 	if sig.Timestamp.IsZero() {
 		sig.Timestamp = time.Now().UTC()
 	}
 
 	if isShort {
-		sig.PinTipPos = indicator.PinTipPositionUp(cur, price)
+		sig.PinTipPos = indicator.PinTipPositionUp(refBar, price)
 	} else {
-		sig.PinTipPos = indicator.PinTipPositionDown(cur, price)
+		sig.PinTipPos = indicator.PinTipPositionDown(refBar, price)
 	}
 
 	// Tiered sizing: 8-25% -> Tier1 (200U), 25%+ -> Tier2 (400U)
@@ -158,11 +254,21 @@ func (e *PinEngine) buildPinSignal(
 		sig.SuggestedOrderUSDT = pinCfg.Tier1OrderUSDT
 	}
 
-	// Data integrity gate: 20d high/low required
+	// Data integrity, funding rate squeeze protection, high-price alert-only, and pin-tip pullback confirmation gates.
+	orderMinAmp := pinCfg.MinAmp1KPct
+	if is2K {
+		orderMinAmp = pinCfg.MinAmp2KPct
+	}
 	if cfg.Risk.Require20dHistory && !snap.History20dReady {
 		sig.PauseReason = "20日高低点历史不完整，等待完整历史数据"
-	} else if pinCfg.HighPriceAlertOnly && pinCfg.HighPriceThreshold > 0 && price > pinCfg.HighPriceThreshold && amp < pinCfg.MinAmp1KPct {
-		sig.PauseReason = fmt.Sprintf("高价币(>%.0fU) %.2f%% 仅观察警报，未达 %.0f%% 下单门槛", pinCfg.HighPriceThreshold, amp, pinCfg.MinAmp1KPct)
+	} else if pinCfg.MaxAdverseFundingRatePct > 0 && snap.HasFundingRate &&
+		((isShort && snap.FundingRate*100.0 <= -pinCfg.MaxAdverseFundingRatePct) ||
+			(!isShort && snap.FundingRate*100.0 >= pinCfg.MaxAdverseFundingRatePct)) {
+		sig.PauseReason = fmt.Sprintf("资金费率极端 (%.3f%%)，规避单边逼空/挤多风险", snap.FundingRate*100.0)
+	} else if pinCfg.HighPriceAlertOnly && pinCfg.HighPriceThreshold > 0 && price > pinCfg.HighPriceThreshold && amp < orderMinAmp {
+		sig.PauseReason = fmt.Sprintf("高价币(>%.0fU) %.2f%% 仅观察警报，未达 %.0f%% 下单门槛", pinCfg.HighPriceThreshold, amp, orderMinAmp)
+	} else if pinCfg.MaxPinTipPosForOrder > 0 && pinCfg.MaxPinTipPosForOrder < 1.0 && sig.PinTipPos > pinCfg.MaxPinTipPosForOrder {
+		sig.PauseReason = fmt.Sprintf("针尖位置 %.3f > %.2f（仍在加速冲刺段，等待回落确认）", sig.PinTipPos, pinCfg.MaxPinTipPosForOrder)
 	}
 
 	// --- Non-offsetting Star Scoring Engine (+X / -Y) ---
@@ -238,8 +344,12 @@ func (e *PinEngine) buildPinSignal(
 					sig.Reasons = append(sig.Reasons, msg)
 				}
 			}
-			// False breakout rejection: high pierced 30m resistance, but current price fell back below it (+1 star for SHORT)
-			if sig.Resistance30m != nil && cur.High > sig.Resistance30m.Price && price < sig.Resistance30m.Price {
+			// False breakout rejection: high (including prev bar on 2K) pierced 30m resistance, but price fell back below it (+1 star for SHORT)
+			spikeHigh := cur.High
+			if is2K && len(snap.Closed1m) > 0 && snap.Closed1m[len(snap.Closed1m)-1].High > spikeHigh {
+				spikeHigh = snap.Closed1m[len(snap.Closed1m)-1].High
+			}
+			if sig.Resistance30m != nil && spikeHigh > sig.Resistance30m.Price && price < sig.Resistance30m.Price {
 				sig.PosStars++
 				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
 					"来源: 已收线30m历史压力 %s (%d次确认)\n冲过压力后回到其下 · 开空支持+1",
@@ -260,8 +370,12 @@ func (e *PinEngine) buildPinSignal(
 					))
 				}
 			}
-			// False breakdown bounce: low pierced 30m support, but current price recovered above it (+1 star for LONG)
-			if sig.Support30m != nil && cur.Low < sig.Support30m.Price && price > sig.Support30m.Price {
+			// False breakdown bounce: low (including prev bar on 2K) pierced 30m support, but price recovered above it (+1 star for LONG)
+			spikeLow := cur.Low
+			if is2K && len(snap.Closed1m) > 0 && snap.Closed1m[len(snap.Closed1m)-1].Low > 0 && (spikeLow == 0 || snap.Closed1m[len(snap.Closed1m)-1].Low < spikeLow) {
+				spikeLow = snap.Closed1m[len(snap.Closed1m)-1].Low
+			}
+			if sig.Support30m != nil && spikeLow > 0 && spikeLow < sig.Support30m.Price && price > sig.Support30m.Price {
 				sig.PosStars++
 				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
 					"来源: 已收线30m历史支撑 %s (%d次确认)\n跌破支撑后回到其上 · 开多支持+1",

@@ -103,4 +103,13 @@ func TestUserDataStreamDispatch(t *testing.T) {
 	if expired := uds.dispatch([]byte(`{"e":"listenKeyExpired","E":1766320005000}`)); !expired {
 		t.Fatalf("expected listenKeyExpired to return true")
 	}
+
+	// Verify ALGO_UPDATE dispatch for Binance Algo Order API conditional stops
+	algoPayload := []byte(`{"e":"ALGO_UPDATE","E":1766320009000,"o":{"caid":"FOMO-SL-1","aid":987654,"s":"AGTUSDT","S":"BUY","ps":"SHORT","o":"STOP_MARKET","X":"CANCELED","q":"5000"}}`)
+	if expired := uds.dispatch(algoPayload); expired {
+		t.Fatalf("ALGO_UPDATE should not signal listenKeyExpired")
+	}
+	if got.EventType != "ALGO_UPDATE" || got.AlgoID != 987654 || got.OrderStatus != "CANCELED" || got.PositionSide != "SHORT" {
+		t.Fatalf("unexpected ALGO_UPDATE event: %+v", got)
+	}
 }

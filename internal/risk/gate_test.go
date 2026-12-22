@@ -97,4 +97,21 @@ func TestGateChecks(t *testing.T) {
 	if dec := g.Check(baseSignal(), Context{Cfg: cfg, LastWSUpdate: now.Add(301 * time.Second), Now: now.Add(301 * time.Second)}); !dec.Allow {
 		t.Fatalf("expected allow after cooldown, got %+v", dec)
 	}
+
+	// 9. Same-direction position cap blocks correlated overexposure
+	if dec := g.Check(baseSignal(), Context{Cfg: cfg, SameDirectionPositions: 3, LastWSUpdate: now.Add(301 * time.Second), Now: now.Add(301 * time.Second)}); dec.Allow {
+		t.Fatalf("expected MaxSameDirectionPositions=3 to block")
+	}
+
+	// 10. Consecutive losses trigger global cooldown
+	t2 := now.Add(400 * time.Second)
+	g.RecordTradeResult(-5.0, t2, cfg)
+	g.RecordTradeResult(-5.0, t2, cfg)
+	triggered, _ := g.RecordTradeResult(-5.0, t2, cfg)
+	if !triggered {
+		t.Fatalf("expected 3 consecutive losses to trigger cooldown")
+	}
+	if dec := g.Check(baseSignal(), Context{Cfg: cfg, LastWSUpdate: t2.Add(time.Minute), Now: t2.Add(time.Minute)}); dec.Allow {
+		t.Fatalf("expected global loss cooldown to block")
+	}
 }

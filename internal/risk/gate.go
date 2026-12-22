@@ -18,8 +18,10 @@ type Decision struct {
 }
 
 type Gate struct {
-	mu           sync.Mutex
-	lastOrderMap map[string]time.Time
+	mu                sync.Mutex
+	lastOrderMap      map[string]time.Time
+	consecutiveLosses int
+	lossCooldownUntil time.Time
 }
 
 func NewGate() *Gate {
@@ -29,12 +31,15 @@ func NewGate() *Gate {
 }
 
 type Context struct {
-	Cfg             config.Config
-	OpenPositions   int
-	HasOpenSymbol   bool
-	DailyRealizedPL float64
-	LastWSUpdate    time.Time
-	Now             time.Time
+	Cfg                    config.Config
+	OpenPositions          int
+	OpenLimits             int
+	SameDirectionPositions int
+	HasOpenSymbol          bool
+	DailyRealizedPL        float64
+	LastWSUpdate           time.Time
+	MacroPauseReason       string
+	Now                    time.Time
 }
 
 func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
@@ -65,6 +70,9 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 			),
 		}
 	}
+	if rctx.MacroPauseReason != "" {
+		return Decision{Allow: false, Reason: rctx.MacroPauseReason}
+	}
 	if cfg.Risk.MaxWSDelaySeconds > 0 && !rctx.LastWSUpdate.IsZero() {
 		delay := now.Sub(rctx.LastWSUpdate)
 		if delay > time.Duration(cfg.Risk.MaxWSDelaySeconds)*time.Second {
@@ -77,6 +85,9 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 	if cfg.Risk.MaxOpenPositions > 0 && rctx.OpenPositions >= cfg.Risk.MaxOpenPositions {
 		return Decision{Allow: false, Reason: fmt.Sprintf("已达最大同时持仓数上限 (%d)", cfg.Risk.MaxOpenPositions)}
 	}
+	if cfg.Risk.MaxSameDirectionPositions > 0 && rctx.SameDirectionPositions >= cfg.Risk.MaxSameDirectionPositions {
+		return Decision{Allow: false, Reason: fmt.Sprintf("已达同方向最大持仓上限 (%d)", cfg.Risk.MaxSameDirectionPositions)}
+	}
 	if cfg.Risk.DailyMaxLossUSDT > 0 && rctx.DailyRealizedPL <= -cfg.Risk.DailyMaxLossUSDT {
 		return Decision{
 			Allow:             false,
@@ -86,6 +97,11 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 	}
 
 	g.mu.Lock()
+	if now.Before(g.lossCooldownUntil) {
+		remain := g.lossCooldownUntil.Sub(now).Truncate(time.Second)
+		g.mu.Unlock()
+		return Decision{Allow: false, Reason: fmt.Sprintf("连续止损冷静期中 (剩余 %s)", remain)}
+	}
 	cd := time.Duration(cfg.Trading.Pin.CooldownSeconds) * time.Second
 	if cd > 0 {
 		if last, ok := g.lastOrderMap[sig.Symbol]; ok && now.Sub(last) < cd {
@@ -145,4 +161,37 @@ func (g *Gate) IsCoolingDown(symbol string, cooldownSec int, now time.Time) bool
 		return true
 	}
 	return false
+}
+
+// RecordTradeResult tracks consecutive losing trades and activates a global cooldown after MaxConsecutiveLosses.
+func (g *Gate) RecordTradeResult(realizedPnL float64, now time.Time, cfg config.Config) (bool, time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if realizedPnL < 0 {
+		g.consecutiveLosses++
+		if cfg.Risk.MaxConsecutiveLosses > 0 && cfg.Risk.LossCooldownMinutes > 0 && g.consecutiveLosses >= cfg.Risk.MaxConsecutiveLosses {
+			g.lossCooldownUntil = now.Add(time.Duration(cfg.Risk.LossCooldownMinutes) * time.Minute)
+			g.consecutiveLosses = 0
+			return true, g.lossCooldownUntil
+		}
+	} else if realizedPnL > 0 {
+		g.consecutiveLosses = 0
+	}
+	return false, time.Time{}
+}
+
+// IsLossCoolingDown reports whether the global consecutive-loss circuit breaker is active.
+func (g *Gate) IsLossCoolingDown(now time.Time) (time.Duration, bool) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.Before(g.lossCooldownUntil) {
+		return g.lossCooldownUntil.Sub(now), true
+	}
+	return 0, false
 }

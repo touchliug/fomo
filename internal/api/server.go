@@ -31,8 +31,10 @@ type Server struct {
 	paper        *execution.PaperExecutor
 	execProvider func() execution.Executor
 	store        *store.Store
-	router       *notify.CommandRouter
-	sessions     *sessionManager
+	router        *notify.CommandRouter
+	sessions      *sessionManager
+	wsHub         *WSHub
+	intelProvider func() map[string]any
 }
 
 func NewServer(addr string, cfgMgr *config.Manager, hub *market.Hub, paper *execution.PaperExecutor, st *store.Store, router *notify.CommandRouter) *Server {
@@ -44,11 +46,23 @@ func NewServer(addr string, cfgMgr *config.Manager, hub *market.Hub, paper *exec
 		store:    st,
 		router:   router,
 		sessions: newSessionManager(),
+		wsHub:    NewWSHub(),
 	}
 }
 
 func (s *Server) SetExecutorProvider(fn func() execution.Executor) {
 	s.execProvider = fn
+}
+
+func (s *Server) SetIntelProvider(fn func() map[string]any) {
+	s.intelProvider = fn
+}
+
+// BroadcastEvent pushes a real-time event to all connected /api/ws clients.
+func (s *Server) BroadcastEvent(eventType string, payload any) {
+	if s.wsHub != nil {
+		s.wsHub.BroadcastEvent(eventType, payload)
+	}
 }
 
 func (s *Server) activeExec() execution.Executor {
@@ -71,6 +85,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/limits", s.requireAuth(s.handleLimits))
 	mux.HandleFunc("GET /api/signals", s.requireAuth(s.handleSignals))
 	mux.HandleFunc("GET /api/orders", s.requireAuth(s.handleOrders))
+	mux.HandleFunc("GET /api/analytics", s.requireAuth(s.handleAnalytics))
+	mux.HandleFunc("GET /api/intel", s.requireAuth(s.handleIntel))
+	mux.HandleFunc("GET /api/ws", s.requireAuth(s.handleWS))
 	mux.HandleFunc("POST /api/command", s.requireAuth(s.handleCommand))
 
 	if distFS, err := web.DistFS(); err == nil {
@@ -210,6 +227,45 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, recs)
 }
 
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	rng := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("range")))
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+	if mode == "" {
+		mode = string(s.cfgMgr.Get().RunMode)
+	}
+	if mode == "all" {
+		mode = ""
+	}
+	now := time.Now().UTC()
+	var since time.Time
+	switch rng {
+	case "day", "today", "1d":
+		since = now.Truncate(24 * time.Hour)
+	case "week", "7d":
+		since = now.Add(-7 * 24 * time.Hour)
+	case "month", "30d":
+		since = now.Add(-30 * 24 * time.Hour)
+	case "all", "":
+		since = time.Unix(0, 0).UTC()
+	default:
+		since = now.Add(-7 * 24 * time.Hour)
+	}
+	rep, err := s.store.BuildAnalytics(since, mode)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleIntel(w http.ResponseWriter, _ *http.Request) {
+	if s.intelProvider == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"calendar": nil, "bsc": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.intelProvider())
+}
+
 func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	// CSRF protection: require application/json so browser simple cross-site requests cannot invoke commands.
 	ct := r.Header.Get("Content-Type")
@@ -233,6 +289,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
 		Command string `json:"command"`
 	}

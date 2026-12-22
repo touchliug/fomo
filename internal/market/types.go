@@ -54,6 +54,8 @@ type Snapshot struct {
 	PrevMin24hLow    float64
 	HasPrevMin24h    bool
 	TodayOpen        float64
+	FundingRate      float64
+	HasFundingRate   bool
 	High20d          float64
 	Low20d           float64
 	History20dReady  bool
@@ -69,6 +71,19 @@ type Snapshot struct {
 	Closed1d         []Candle
 	Current1d        Candle
 	HasCurrent1d     bool
+}
+
+// FastTick is a zero-allocation summary returned on every 1m kline WS update so the hot path
+// avoids deep-copying 1,000+ historical candles unless a strategy threshold or bar close fires.
+type FastTick struct {
+	Symbol          string
+	Price           float64
+	EventTime       time.Time
+	Current1m       Candle
+	Prev1m          Candle
+	HasPrev1m       bool
+	IsNewMinute     bool
+	History20dReady bool
 }
 
 // RingBuffer stores fixed-capacity chronologically ordered candles.

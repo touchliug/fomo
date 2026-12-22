@@ -244,14 +244,18 @@ func ClusterSupportResistance(closed30m []market.Candle, pivotSpan int, clusterP
 	}
 
 	tol := clusterPct / 100.0
-	resistances = mergeAndCount(rawHighs, closed30m, tol, true)
-	supports = mergeAndCount(rawLows, closed30m, tol, false)
+	minSep := pivotSpan + 1
+	resistances = mergeAndCount(rawHighs, closed30m, tol, minSep, true)
+	supports = mergeAndCount(rawLows, closed30m, tol, minSep, false)
 	return supports, resistances
 }
 
-func mergeAndCount(pivots []float64, candles []market.Candle, tol float64, isResistance bool) []LevelCluster {
+func mergeAndCount(pivots []float64, candles []market.Candle, tol float64, minSep int, isResistance bool) []LevelCluster {
 	if len(pivots) == 0 {
 		return nil
+	}
+	if minSep < 1 {
+		minSep = 1
 	}
 	sort.Float64s(pivots)
 
@@ -278,16 +282,20 @@ func mergeAndCount(pivots []float64, candles []market.Candle, tol float64, isRes
 	out := make([]LevelCluster, 0, len(groups))
 	for _, g := range groups {
 		lvl := g.sum / float64(g.count)
+		// Count distinct swing touches separated by at least `minSep` candles so flat sideways
+		// ranges don't inflate confirmation counts to 50+.
 		touches := 0
-		for _, c := range candles {
+		lastTouchIdx := -minSep - 1
+		for i, c := range candles {
+			hit := false
 			if isResistance {
-				if c.High >= lvl*(1-tol) && c.High <= lvl*(1+tol) {
-					touches++
-				}
+				hit = c.High >= lvl*(1-tol) && c.High <= lvl*(1+tol)
 			} else {
-				if c.Low >= lvl*(1-tol) && c.Low <= lvl*(1+tol) {
-					touches++
-				}
+				hit = c.Low >= lvl*(1-tol) && c.Low <= lvl*(1+tol)
+			}
+			if hit && i-lastTouchIdx >= minSep {
+				touches++
+				lastTouchIdx = i
 			}
 		}
 		if touches < g.count {

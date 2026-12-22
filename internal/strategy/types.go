@@ -15,6 +15,8 @@ const (
 	SignalPin2KUp           SignalType = "PIN_2K_UP"
 	SignalPin1KDown         SignalType = "PIN_1K_DOWN"
 	SignalPin2KDown         SignalType = "PIN_2K_DOWN"
+	SignalBoll10mPierceUp   SignalType = "BOLL_10M_PIERCE_UP"
+	SignalBoll10mPierceDown SignalType = "BOLL_10M_PIERCE_DOWN"
 	SignalDailyVolDropShort SignalType = "DAILY_VOL_DROP_SHORT"
 	SignalETHSpreadUp       SignalType = "ETH_SPREAD_UP"
 	SignalETHSpreadDown     SignalType = "ETH_SPREAD_DOWN"
@@ -74,7 +76,7 @@ func (s Signal) FormatCard(actionNote string) string {
 	var b strings.Builder
 
 	switch s.Type {
-	case SignalPin1KUp, SignalPin2KUp, SignalPin1KDown, SignalPin2KDown:
+	case SignalPin1KUp, SignalPin2KUp, SignalPin1KDown, SignalPin2KDown, SignalBoll10mPierceUp, SignalBoll10mPierceDown:
 		fmt.Fprintf(&b, "[%s] 🚨 %s %s | %.2f%%\n", ts, s.Symbol, s.Title, s.AmplitudePct)
 		fmt.Fprintf(&b, "价: %s | 24h: %+.2f%% | 今日: %+.2f%%\n", fmtPx(s.Price), s.Change24hPct, s.TodayChangePc)
 		fmt.Fprintf(&b, "观察星级: +%d / %d (不抵消)\n", s.PosStars, s.NegStars)

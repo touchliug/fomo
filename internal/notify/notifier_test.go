@@ -116,4 +116,21 @@ func TestCommandRouterValidationAndWatchCallback(t *testing.T) {
 	if len(paper.OpenLimitOrders()) != 0 {
 		t.Fatalf("expected /auto off to cancel all resting limit orders")
 	}
+
+	// Phase 3 commands: /set toggles, /intel, and inline keyboard generation
+	if r := router.Handle(context.Background(), "/set pierce on"); !strings.Contains(r, "已更新") || !cfgMgr.Get().Trading.Pin.Boll10mPierceEnabled {
+		t.Fatalf("expected /set pierce on to update config, got %q", r)
+	}
+	if r := router.Handle(context.Background(), "/set autopool on"); !strings.Contains(r, "已更新") || !cfgMgr.Get().Trading.DailyWatchlist.AutoPoolEnabled {
+		t.Fatalf("expected /set autopool on to update config, got %q", r)
+	}
+	if r := router.Handle(context.Background(), "/set calendar on"); !strings.Contains(r, "已更新") || !cfgMgr.Get().Intel.Calendar.Enabled {
+		t.Fatalf("expected /set calendar on to update config, got %q", r)
+	}
+	if kb := buildInlineKeyboard("✅ [自动下单回执 · paper]\n币种: AGTUSDT | 方向: SELL"); kb == nil {
+		t.Fatalf("expected inline keyboard attached for open receipt")
+	}
+	if title, tmpl := classifyAlertCard("🛡️ [宏观避险窗口开启]"); title == "" || tmpl != "orange" {
+		t.Fatalf("unexpected Feishu card classification: %q %q", title, tmpl)
+	}
 }

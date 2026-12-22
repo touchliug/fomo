@@ -160,4 +160,15 @@ func TestAPICSRFAndTokenAuth(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin, got %d", rec.Code)
 	}
+
+	// Phase 3 authenticated analytics & intel endpoints
+	for _, ep := range []string{"/api/analytics?range=week", "/api/intel"} {
+		r := httptest.NewRequest(http.MethodGet, ep, nil)
+		r.Header.Set("Authorization", "Bearer script-token")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s, got %d: %s", ep, w.Code, w.Body.String())
+		}
+	}
 }

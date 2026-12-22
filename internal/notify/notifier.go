@@ -103,10 +103,11 @@ func (ConsoleSender) Send(_ context.Context, text string) error {
 	return nil
 }
 
-// FeishuSender sends text messages to a Feishu (Lark) custom bot webhook.
+// FeishuSender sends text or interactive card messages to a Feishu (Lark) custom bot webhook.
 type FeishuSender struct {
 	webhookURL string
 	secret     string
+	useCard    bool
 	client     *http.Client
 }
 
@@ -114,6 +115,7 @@ func NewFeishuSender(cfg config.FeishuConfig) *FeishuSender {
 	return &FeishuSender{
 		webhookURL: strings.TrimSpace(cfg.WebhookURL),
 		secret:     strings.TrimSpace(cfg.Secret),
+		useCard:    cfg.UseCard,
 		client:     &http.Client{Timeout: 10 * time.Second},
 	}
 }
@@ -124,11 +126,35 @@ func (f *FeishuSender) Send(ctx context.Context, text string) error {
 	if f.webhookURL == "" {
 		return nil
 	}
-	payload := map[string]any{
-		"msg_type": "text",
-		"content": map[string]string{
-			"text": text,
-		},
+	var payload map[string]any
+	if f.useCard {
+		title, tmpl := classifyAlertCard(text)
+		payload = map[string]any{
+			"msg_type": "interactive",
+			"card": map[string]any{
+				"config": map[string]any{"wide_screen_mode": true},
+				"header": map[string]any{
+					"title":    map[string]string{"tag": "plain_text", "content": title},
+					"template": tmpl,
+				},
+				"elements": []map[string]any{
+					{
+						"tag": "div",
+						"text": map[string]string{
+							"tag":     "lark_md",
+							"content": text,
+						},
+					},
+				},
+			},
+		}
+	} else {
+		payload = map[string]any{
+			"msg_type": "text",
+			"content": map[string]string{
+				"text": text,
+			},
+		}
 	}
 	if f.secret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
@@ -141,16 +167,35 @@ func (f *FeishuSender) Send(ctx context.Context, text string) error {
 	return postJSON(ctx, f.client, f.webhookURL, payload)
 }
 
-// WeComSender sends text messages to an Enterprise WeChat (WeCom) group bot webhook.
+func classifyAlertCard(text string) (title, template string) {
+	switch {
+	case strings.Contains(text, "熔断") || strings.Contains(text, "裸奔") || strings.Contains(text, "止损缺失") || strings.Contains(text, "🛑"):
+		return "FOMO 风控/止损告警", "red"
+	case strings.Contains(text, "✅") || strings.Contains(text, "💰") || strings.Contains(text, "🟢"):
+		return "FOMO 交易回执", "green"
+	case strings.Contains(text, "📅") || strings.Contains(text, "🛡️"):
+		return "FOMO 宏观财经日历 L3", "orange"
+	case strings.Contains(text, "🐋"):
+		return "FOMO BSC 链上异动", "purple"
+	case strings.Contains(text, "📈"):
+		return "FOMO 策略复盘战报", "blue"
+	default:
+		return "FOMO 信号雷达", "yellow"
+	}
+}
+
+// WeComSender sends text or markdown messages to an Enterprise WeChat (WeCom) group bot webhook.
 type WeComSender struct {
-	webhookURL string
-	client     *http.Client
+	webhookURL  string
+	useMarkdown bool
+	client      *http.Client
 }
 
 func NewWeComSender(cfg config.WeComConfig) *WeComSender {
 	return &WeComSender{
-		webhookURL: strings.TrimSpace(cfg.WebhookURL),
-		client:     &http.Client{Timeout: 10 * time.Second},
+		webhookURL:  strings.TrimSpace(cfg.WebhookURL),
+		useMarkdown: cfg.UseMarkdown,
+		client:      &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -160,11 +205,22 @@ func (w *WeComSender) Send(ctx context.Context, text string) error {
 	if w.webhookURL == "" {
 		return nil
 	}
-	payload := map[string]any{
-		"msgtype": "text",
-		"text": map[string]string{
-			"content": text,
-		},
+	var payload map[string]any
+	if w.useMarkdown {
+		title, _ := classifyAlertCard(text)
+		payload = map[string]any{
+			"msgtype": "markdown",
+			"markdown": map[string]string{
+				"content": "**" + title + "**\n" + text,
+			},
+		}
+	} else {
+		payload = map[string]any{
+			"msgtype": "text",
+			"text": map[string]string{
+				"content": text,
+			},
+		}
 	}
 	return postJSON(ctx, w.client, w.webhookURL, payload)
 }

@@ -29,8 +29,10 @@ type LimitOrder struct {
 type Executor interface {
 	Mode() string
 	OpenCount() int
+	CountBySide(posSide string) int
 	HasOpen(symbol string) bool
 	HasOpenSide(symbol, posSide string) bool
+	HasLimit(symbol, strategyName string) bool
 	Positions() []Position
 	OpenLimitOrders() []LimitOrder
 

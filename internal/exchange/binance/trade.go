@@ -165,6 +165,21 @@ func (c *TradeClient) SetLeverage(ctx context.Context, symbol string, leverage i
 	return c.doSigned(ctx, http.MethodPost, "/fapi/v1/leverage", q, nil)
 }
 
+// SetMarginType switches a symbol's margin mode (ISOLATED or CROSSED), ignoring -4046 (already set).
+func (c *TradeClient) SetMarginType(ctx context.Context, symbol, marginType string) error {
+	if symbol == "" || marginType == "" {
+		return nil
+	}
+	q := url.Values{}
+	q.Set("symbol", symbol)
+	q.Set("marginType", strings.ToUpper(marginType))
+	err := c.doSigned(ctx, http.MethodPost, "/fapi/v1/marginType", q, nil)
+	if err != nil && strings.Contains(err.Error(), "-4046") {
+		return nil
+	}
+	return err
+}
+
 type OrderParams struct {
 	Symbol           string
 	Side             string // BUY | SELL
@@ -253,7 +268,7 @@ func (c *TradeClient) QueryOrder(ctx context.Context, symbol string, orderID int
 	return resp, err
 }
 
-func (c *TradeClient) CancelOrder(ctx context.Context, symbol string, orderID int64, clientOrderID string) error {
+func (c *TradeClient) CancelOrder(ctx context.Context, symbol string, orderID int64, clientOrderID string) (OrderResponse, error) {
 	q := url.Values{}
 	q.Set("symbol", symbol)
 	if orderID > 0 {
@@ -261,7 +276,97 @@ func (c *TradeClient) CancelOrder(ctx context.Context, symbol string, orderID in
 	} else if clientOrderID != "" {
 		q.Set("origClientOrderId", clientOrderID)
 	}
-	return c.doSigned(ctx, http.MethodDelete, "/fapi/v1/order", q, nil)
+	var resp OrderResponse
+	err := c.doSigned(ctx, http.MethodDelete, "/fapi/v1/order", q, &resp)
+	return resp, err
+}
+
+// AlgoOrderParams defines parameters for Binance USD-M Futures Conditional Algo Orders
+// (POST /fapi/v1/algoOrder: STOP_MARKET, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+type AlgoOrderParams struct {
+	Symbol        string
+	Side          string // BUY | SELL
+	PositionSide  string // LONG | SHORT (required for Hedge Mode)
+	Type          string // STOP_MARKET | TAKE_PROFIT_MARKET | TRAILING_STOP_MARKET
+	Quantity      string
+	TriggerPrice  string // trigger price for STOP_MARKET / TAKE_PROFIT_MARKET
+	ActivatePrice string // optional activation price for TRAILING_STOP_MARKET
+	CallbackRate  string // callback rate % for TRAILING_STOP_MARKET (0.1 - 10)
+	WorkingType   string // MARK_PRICE | CONTRACT_PRICE
+	ClientAlgoID  string
+}
+
+type AlgoOrderResponse struct {
+	AlgoID       int64  `json:"algoId"`
+	ClientAlgoID string `json:"clientAlgoId"`
+	AlgoType     string `json:"algoType"`
+	OrderType    string `json:"orderType"`
+	Symbol       string `json:"symbol"`
+	Side         string `json:"side"`
+	PositionSide string `json:"positionSide"`
+	AlgoStatus   string `json:"algoStatus"`
+	TriggerPrice string `json:"triggerPrice"`
+	Quantity     string `json:"quantity"`
+}
+
+// PlaceAlgoOrder submits a conditional order via POST /fapi/v1/algoOrder (Binance migrated STOP_MARKET/TP/TRAILING off /fapi/v1/order with -4120).
+func (c *TradeClient) PlaceAlgoOrder(ctx context.Context, p AlgoOrderParams) (AlgoOrderResponse, error) {
+	q := url.Values{}
+	q.Set("algoType", "CONDITIONAL")
+	q.Set("symbol", p.Symbol)
+	q.Set("side", p.Side)
+	if p.PositionSide != "" {
+		q.Set("positionSide", p.PositionSide)
+	}
+	q.Set("type", p.Type)
+	if p.Quantity != "" {
+		q.Set("quantity", p.Quantity)
+	}
+	if p.TriggerPrice != "" {
+		q.Set("triggerPrice", p.TriggerPrice)
+	}
+	if p.ActivatePrice != "" {
+		q.Set("activatePrice", p.ActivatePrice)
+	}
+	if p.CallbackRate != "" {
+		q.Set("callbackRate", p.CallbackRate)
+	}
+	if p.WorkingType != "" {
+		q.Set("workingType", p.WorkingType)
+	}
+	if p.ClientAlgoID != "" {
+		q.Set("clientAlgoId", p.ClientAlgoID)
+	}
+	var resp AlgoOrderResponse
+	err := c.doSigned(ctx, http.MethodPost, "/fapi/v1/algoOrder", q, &resp)
+	return resp, err
+}
+
+// CancelAlgoOrder cancels a resting conditional order via DELETE /fapi/v1/algoOrder.
+func (c *TradeClient) CancelAlgoOrder(ctx context.Context, symbol string, algoID int64, clientAlgoID string) error {
+	q := url.Values{}
+	if symbol != "" {
+		q.Set("symbol", symbol)
+	}
+	if algoID > 0 {
+		q.Set("algoId", strconv.FormatInt(algoID, 10))
+	} else if clientAlgoID != "" {
+		q.Set("clientAlgoId", clientAlgoID)
+	}
+	return c.doSigned(ctx, http.MethodDelete, "/fapi/v1/algoOrder", q, nil)
+}
+
+// GetOpenAlgoOrders lists active conditional algo orders for a symbol (or all symbols if empty).
+func (c *TradeClient) GetOpenAlgoOrders(ctx context.Context, symbol string) ([]AlgoOrderResponse, error) {
+	q := url.Values{}
+	if symbol != "" {
+		q.Set("symbol", symbol)
+	}
+	var resp []AlgoOrderResponse
+	if err := c.doSigned(ctx, http.MethodGet, "/fapi/v1/openAlgoOrders", q, &resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 type PositionRisk struct {

@@ -15,26 +15,29 @@ import (
 )
 
 type Position struct {
-	OrderID         string    `json:"order_id"`
-	Mode            string    `json:"mode"`
-	Symbol          string    `json:"symbol"`
-	Strategy        string    `json:"strategy"`
-	Side            string    `json:"side"`          // BUY | SELL
-	PositionSide    string    `json:"position_side"` // LONG | SHORT
-	StopOrderID     string    `json:"stop_order_id,omitempty"`
-	ManualClose     bool      `json:"manual_close,omitempty"`
-	EntryPrice      float64   `json:"entry_price"`
-	Quantity        float64   `json:"quantity"`
-	NotionalUSDT    float64   `json:"notional_usdt"`
-	StopLoss        float64   `json:"stop_loss"`
-	TakeProfit      float64   `json:"take_profit"`
-	StopLossPct     float64   `json:"stop_loss_pct"`
-	TakeProfitPct   float64   `json:"take_profit_pct"`
-	TrailingPct     float64   `json:"trailing_pct"`
-	BestPrice       float64   `json:"best_price"`
-	EntryFeeUSDT    float64   `json:"entry_fee_usdt"`
-	OpenedAt        time.Time `json:"opened_at"`
-	lastSavedBestPx float64
+	OrderID               string    `json:"order_id"`
+	Mode                  string    `json:"mode"`
+	Symbol                string    `json:"symbol"`
+	Strategy              string    `json:"strategy"`
+	Side                  string    `json:"side"`          // BUY | SELL
+	PositionSide          string    `json:"position_side"` // LONG | SHORT
+	StopOrderID           string    `json:"stop_order_id,omitempty"`
+	TPOrderID             string    `json:"tp_order_id,omitempty"`
+	TrailingOrderID       string    `json:"trailing_order_id,omitempty"`
+	ManualClose           bool      `json:"manual_close,omitempty"`
+	EntryPrice            float64   `json:"entry_price"`
+	Quantity              float64   `json:"quantity"`
+	NotionalUSDT          float64   `json:"notional_usdt"`
+	StopLoss              float64   `json:"stop_loss"`
+	TakeProfit            float64   `json:"take_profit"`
+	StopLossPct           float64   `json:"stop_loss_pct"`
+	TakeProfitPct         float64   `json:"take_profit_pct"`
+	TrailingPct           float64   `json:"trailing_pct"`
+	TrailingActivationPct float64   `json:"trailing_activation_pct"`
+	BestPrice             float64   `json:"best_price"`
+	EntryFeeUSDT          float64   `json:"entry_fee_usdt"`
+	OpenedAt              time.Time `json:"opened_at"`
+	lastSavedBestPx       float64
 }
 
 type CloseReceipt struct {
@@ -78,26 +81,29 @@ func NewPaperExecutor(st *store.Store, onClosed func(CloseReceipt)) (*PaperExecu
 				ps = PositionSideForOrderSide(o.Side)
 			}
 			p.positions[posKey(o.Symbol, ps)] = &Position{
-				OrderID:         o.OrderID,
-				Mode:            o.Mode,
-				Symbol:          o.Symbol,
-				Strategy:        o.Strategy,
-				Side:            o.Side,
-				PositionSide:    ps,
-				StopOrderID:     o.StopOrderID,
-				ManualClose:     o.ManualClose,
-				EntryPrice:      o.EntryPrice,
-				Quantity:        o.Quantity,
-				NotionalUSDT:    o.NotionalUSDT,
-				StopLoss:        o.StopLoss,
-				TakeProfit:      o.TakeProfit,
-				StopLossPct:     o.StopLossPct,
-				TakeProfitPct:   o.TakeProfitPct,
-				TrailingPct:     o.TrailingPct,
-				BestPrice:       bestPx,
-				EntryFeeUSDT:    o.FeeUSDT,
-				OpenedAt:        o.OpenedAt,
-				lastSavedBestPx: bestPx,
+				OrderID:               o.OrderID,
+				Mode:                  o.Mode,
+				Symbol:                o.Symbol,
+				Strategy:              o.Strategy,
+				Side:                  o.Side,
+				PositionSide:          ps,
+				StopOrderID:           o.StopOrderID,
+				TPOrderID:             o.TPOrderID,
+				TrailingOrderID:       o.TrailingOrderID,
+				ManualClose:           o.ManualClose,
+				EntryPrice:            o.EntryPrice,
+				Quantity:              o.Quantity,
+				NotionalUSDT:          o.NotionalUSDT,
+				StopLoss:              o.StopLoss,
+				TakeProfit:            o.TakeProfit,
+				StopLossPct:           o.StopLossPct,
+				TakeProfitPct:         o.TakeProfitPct,
+				TrailingPct:           o.TrailingPct,
+				TrailingActivationPct: o.TrailingActivationPct,
+				BestPrice:             bestPx,
+				EntryFeeUSDT:          o.FeeUSDT,
+				OpenedAt:              o.OpenedAt,
+				lastSavedBestPx:       bestPx,
 			}
 		}
 	}
@@ -118,6 +124,18 @@ func (p *PaperExecutor) OpenCount() int {
 	return len(p.positions)
 }
 
+func (p *PaperExecutor) CountBySide(posSide string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, pos := range p.positions {
+		if pos.PositionSide == posSide {
+			n++
+		}
+	}
+	return n
+}
+
 func (p *PaperExecutor) HasOpen(symbol string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -130,6 +148,13 @@ func (p *PaperExecutor) HasOpenSide(symbol, posSide string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, ok := p.positions[posKey(symbol, posSide)]
+	return ok
+}
+
+func (p *PaperExecutor) HasLimit(symbol, strategyName string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.limitOrders[limitKey(symbol, strategyName)]
 	return ok
 }
 
@@ -176,9 +201,11 @@ func (p *PaperExecutor) openFilledPosition(symbol, strategyName, side string, fi
 	slPct := cfg.Trading.StopLossPct / 100.0
 	tpPct := cfg.Trading.TakeProfitPct / 100.0
 	trailPct := cfg.Trading.TrailingStopPct
+	trailActPct := cfg.Trading.TrailingActivationPct
 	if manualClose {
 		tpPct = 0
 		trailPct = 0
+		trailActPct = 0
 	}
 
 	var sl, tp float64
@@ -197,25 +224,26 @@ func (p *PaperExecutor) openFilledPosition(symbol, strategyName, side string, fi
 	now := time.Now().UTC()
 	id := fmt.Sprintf("PAPER-%d-%d", now.UnixMilli(), p.seq.Add(1))
 	pos := &Position{
-		OrderID:         id,
-		Mode:            "paper",
-		Symbol:          symbol,
-		Strategy:        strategyName,
-		Side:            side,
-		PositionSide:    ps,
-		ManualClose:     manualClose,
-		EntryPrice:      fillPx,
-		Quantity:        qty,
-		NotionalUSDT:    notionalUSDT,
-		StopLoss:        sl,
-		TakeProfit:      tp,
-		StopLossPct:     cfg.Trading.StopLossPct,
-		TakeProfitPct:   tpPct * 100.0,
-		TrailingPct:     trailPct,
-		BestPrice:       fillPx,
-		EntryFeeUSDT:    entryFee,
-		OpenedAt:        now,
-		lastSavedBestPx: fillPx,
+		OrderID:               id,
+		Mode:                  "paper",
+		Symbol:                symbol,
+		Strategy:              strategyName,
+		Side:                  side,
+		PositionSide:          ps,
+		ManualClose:           manualClose,
+		EntryPrice:            fillPx,
+		Quantity:              qty,
+		NotionalUSDT:          notionalUSDT,
+		StopLoss:              sl,
+		TakeProfit:            tp,
+		StopLossPct:           cfg.Trading.StopLossPct,
+		TakeProfitPct:         tpPct * 100.0,
+		TrailingPct:           trailPct,
+		TrailingActivationPct: trailActPct,
+		BestPrice:             fillPx,
+		EntryFeeUSDT:          entryFee,
+		OpenedAt:              now,
+		lastSavedBestPx:       fillPx,
 	}
 
 	key := posKey(symbol, ps)
@@ -229,25 +257,26 @@ func (p *PaperExecutor) openFilledPosition(symbol, strategyName, side string, fi
 
 	if p.store != nil {
 		if err := p.store.InsertOrder(store.OrderRecord{
-			OrderID:       pos.OrderID,
-			Mode:          pos.Mode,
-			Symbol:        pos.Symbol,
-			Strategy:      pos.Strategy,
-			Side:          pos.Side,
-			PositionSide:  pos.PositionSide,
-			ManualClose:   pos.ManualClose,
-			EntryPrice:    pos.EntryPrice,
-			Quantity:      pos.Quantity,
-			NotionalUSDT:  pos.NotionalUSDT,
-			StopLoss:      pos.StopLoss,
-			TakeProfit:    pos.TakeProfit,
-			StopLossPct:   pos.StopLossPct,
-			TakeProfitPct: pos.TakeProfitPct,
-			TrailingPct:   pos.TrailingPct,
-			BestPrice:     pos.BestPrice,
-			Status:        "OPEN",
-			FeeUSDT:       pos.EntryFeeUSDT,
-			OpenedAt:      pos.OpenedAt,
+			OrderID:               pos.OrderID,
+			Mode:                  pos.Mode,
+			Symbol:                pos.Symbol,
+			Strategy:              pos.Strategy,
+			Side:                  pos.Side,
+			PositionSide:          pos.PositionSide,
+			ManualClose:           pos.ManualClose,
+			EntryPrice:            pos.EntryPrice,
+			Quantity:              pos.Quantity,
+			NotionalUSDT:          pos.NotionalUSDT,
+			StopLoss:              pos.StopLoss,
+			TakeProfit:            pos.TakeProfit,
+			StopLossPct:           pos.StopLossPct,
+			TakeProfitPct:         pos.TakeProfitPct,
+			TrailingPct:           pos.TrailingPct,
+			TrailingActivationPct: pos.TrailingActivationPct,
+			BestPrice:             pos.BestPrice,
+			Status:                "OPEN",
+			FeeUSDT:               pos.EntryFeeUSDT,
+			OpenedAt:              pos.OpenedAt,
 		}); err != nil {
 			p.mu.Lock()
 			if cur, ok := p.positions[key]; ok && cur.OrderID == pos.OrderID {
@@ -325,18 +354,24 @@ func (p *PaperExecutor) CancelAllLimits(_ context.Context) int {
 
 // OnPriceTick checks resting limit fills, hard stop-loss, optional take-profit, and optional trailing stop.
 func (p *PaperExecutor) OnPriceTick(symbol string, price float64, cfg config.Config) {
-	p.OnPriceRange(symbol, price, price, price, cfg)
+	p.OnPriceRangeAt(symbol, price, price, price, time.Time{}, cfg)
 }
 
-// OnPriceRange evaluates resting limit fills against [barLow, barHigh] and stop/take-profit against mark price.
+// OnPriceRange evaluates resting limit fills and stop/take-profit against [barLow, barHigh].
 func (p *PaperExecutor) OnPriceRange(symbol string, price, barHigh, barLow float64, cfg config.Config) {
+	p.OnPriceRangeAt(symbol, price, barHigh, barLow, time.Time{}, cfg)
+}
+
+// OnPriceRangeAt evaluates resting limit fills and intrabar stops while avoiding look-ahead fills
+// for limit orders placed/updated after barOpenTime (or positions opened during the current bar).
+func (p *PaperExecutor) OnPriceRangeAt(symbol string, price, barHigh, barLow float64, barOpenTime time.Time, cfg config.Config) {
 	if price <= 0 {
 		return
 	}
-	if barHigh <= 0 {
+	if barHigh <= 0 || barHigh < price {
 		barHigh = price
 	}
-	if barLow <= 0 {
+	if barLow <= 0 || barLow > price {
 		barLow = price
 	}
 
@@ -347,7 +382,12 @@ func (p *PaperExecutor) OnPriceRange(symbol string, price, barHigh, barLow float
 		if lo.Symbol != symbol {
 			continue
 		}
-		triggered := (lo.Side == "SELL" && barHigh >= lo.Price) || (lo.Side == "BUY" && barLow <= lo.Price)
+		checkHi, checkLo := barHigh, barLow
+		// Avoid phantom look-ahead fill from intrabar extremes that happened before the limit order existed.
+		if !barOpenTime.IsZero() && lo.UpdatedAt.After(barOpenTime.Add(500*time.Millisecond)) {
+			checkHi, checkLo = price, price
+		}
+		triggered := (lo.Side == "SELL" && checkHi >= lo.Price) || (lo.Side == "BUY" && checkLo <= lo.Price)
 		if triggered {
 			filledLimits = append(filledLimits, *lo)
 			delete(p.limitOrders, k)
@@ -356,12 +396,14 @@ func (p *PaperExecutor) OnPriceRange(symbol string, price, barHigh, barLow float
 	onLimitFill := p.onLimitFill
 	p.mu.Unlock()
 
+	justFilled := make(map[string]bool)
 	for _, lo := range filledLimits {
 		pos, err := p.openFilledPosition(lo.Symbol, lo.Strategy, lo.Side, lo.Price, lo.NotionalUSDT, cfg.Risk.PaperMakerFeeBps, lo.ManualClose, cfg)
 		if err != nil {
 			log.Printf("[Paper] resting limit fill skipped (%s): %v", lo.Symbol, err)
 			continue
 		}
+		justFilled[posKey(pos.Symbol, pos.PositionSide)] = true
 		if onLimitFill != nil {
 			onLimitFill(pos)
 		}
@@ -369,16 +411,27 @@ func (p *PaperExecutor) OnPriceRange(symbol string, price, barHigh, barLow float
 
 	// 2. Evaluate open positions (both LONG and SHORT keys for symbol).
 	for _, ps := range []string{"SHORT", "LONG"} {
-		p.checkPositionStop(posKey(symbol, ps), price, cfg)
+		k := posKey(symbol, ps)
+		hi, lo := barHigh, barLow
+		if justFilled[k] {
+			hi, lo = price, price
+		}
+		p.checkPositionStop(k, price, hi, lo, barOpenTime, cfg)
 	}
 }
 
-func (p *PaperExecutor) checkPositionStop(key string, price float64, cfg config.Config) {
+func (p *PaperExecutor) checkPositionStop(key string, price, barHigh, barLow float64, barOpenTime time.Time, cfg config.Config) {
 	p.mu.Lock()
 	pos, ok := p.positions[key]
 	if !ok {
 		p.mu.Unlock()
 		return
+	}
+
+	// Only use intrabar high/low extremes for positions that already existed before this bar opened.
+	checkHi, checkLo := price, price
+	if barOpenTime.IsZero() || !pos.OpenedAt.After(barOpenTime.Add(500*time.Millisecond)) {
+		checkHi, checkLo = barHigh, barLow
 	}
 
 	slLabelPct := pos.StopLossPct
@@ -393,42 +446,73 @@ func (p *PaperExecutor) checkPositionStop(key string, price float64, cfg config.
 	var saveBestOrderID string
 	var saveBestPx float64
 	reason := ""
+	execPrice := price
+
 	if pos.Side == "SELL" {
-		if price < pos.BestPrice {
-			pos.BestPrice = price
-			if pos.TrailingPct > 0 && pos.lastSavedBestPx > 0 && (pos.lastSavedBestPx-price)/pos.lastSavedBestPx >= 0.001 {
-				pos.lastSavedBestPx = price
-				saveBestOrderID = pos.OrderID
-				saveBestPx = price
-			}
-		}
-		if pos.StopLoss > 0 && price >= pos.StopLoss {
+		// Conservative order: check hard stop-loss first against intrabar high so paper doesn't escape wick stop-outs.
+		if pos.StopLoss > 0 && checkHi >= pos.StopLoss {
 			reason = fmt.Sprintf("触发 %.1f%% 硬止损", slLabelPct)
-		} else if !pos.ManualClose && pos.TakeProfit > 0 && price <= pos.TakeProfit {
-			reason = fmt.Sprintf("触发 %.1f%% 固定止盈", tpLabelPct)
-		} else if !pos.ManualClose && pos.TrailingPct > 0 && pos.BestPrice < pos.EntryPrice {
-			trailStop := pos.BestPrice * (1.0 + pos.TrailingPct/100.0)
-			if price >= trailStop {
-				reason = fmt.Sprintf("触发 %.1f%% 移动止盈", pos.TrailingPct)
+			execPrice = pos.StopLoss
+			if price > execPrice {
+				execPrice = price
+			}
+		} else {
+			if checkLo < pos.BestPrice {
+				pos.BestPrice = checkLo
+				if pos.TrailingPct > 0 && pos.lastSavedBestPx > 0 && (pos.lastSavedBestPx-checkLo)/pos.lastSavedBestPx >= 0.001 {
+					pos.lastSavedBestPx = checkLo
+					saveBestOrderID = pos.OrderID
+					saveBestPx = checkLo
+				}
+			}
+			if !pos.ManualClose && pos.TakeProfit > 0 && checkLo <= pos.TakeProfit {
+				reason = fmt.Sprintf("触发 %.1f%% 固定止盈", tpLabelPct)
+				execPrice = pos.TakeProfit
+			} else if !pos.ManualClose && pos.TrailingPct > 0 {
+				activated := pos.BestPrice < pos.EntryPrice
+				if pos.TrailingActivationPct > 0 {
+					activated = pos.BestPrice <= pos.EntryPrice*(1.0-pos.TrailingActivationPct/100.0)
+				}
+				if activated {
+					trailStop := pos.BestPrice * (1.0 + pos.TrailingPct/100.0)
+					if price >= trailStop {
+						reason = fmt.Sprintf("触发 %.1f%% 移动止盈", pos.TrailingPct)
+						execPrice = price
+					}
+				}
 			}
 		}
 	} else {
-		if price > pos.BestPrice {
-			pos.BestPrice = price
-			if pos.TrailingPct > 0 && pos.lastSavedBestPx > 0 && (price-pos.lastSavedBestPx)/pos.lastSavedBestPx >= 0.001 {
-				pos.lastSavedBestPx = price
-				saveBestOrderID = pos.OrderID
-				saveBestPx = price
-			}
-		}
-		if pos.StopLoss > 0 && price <= pos.StopLoss {
+		if pos.StopLoss > 0 && checkLo <= pos.StopLoss {
 			reason = fmt.Sprintf("触发 %.1f%% 硬止损", slLabelPct)
-		} else if !pos.ManualClose && pos.TakeProfit > 0 && price >= pos.TakeProfit {
-			reason = fmt.Sprintf("触发 %.1f%% 固定止盈", tpLabelPct)
-		} else if !pos.ManualClose && pos.TrailingPct > 0 && pos.BestPrice > pos.EntryPrice {
-			trailStop := pos.BestPrice * (1.0 - pos.TrailingPct/100.0)
-			if price <= trailStop {
-				reason = fmt.Sprintf("触发 %.1f%% 移动止盈", pos.TrailingPct)
+			execPrice = pos.StopLoss
+			if price < execPrice {
+				execPrice = price
+			}
+		} else {
+			if checkHi > pos.BestPrice {
+				pos.BestPrice = checkHi
+				if pos.TrailingPct > 0 && pos.lastSavedBestPx > 0 && (checkHi-pos.lastSavedBestPx)/pos.lastSavedBestPx >= 0.001 {
+					pos.lastSavedBestPx = checkHi
+					saveBestOrderID = pos.OrderID
+					saveBestPx = checkHi
+				}
+			}
+			if !pos.ManualClose && pos.TakeProfit > 0 && checkHi >= pos.TakeProfit {
+				reason = fmt.Sprintf("触发 %.1f%% 固定止盈", tpLabelPct)
+				execPrice = pos.TakeProfit
+			} else if !pos.ManualClose && pos.TrailingPct > 0 {
+				activated := pos.BestPrice > pos.EntryPrice
+				if pos.TrailingActivationPct > 0 {
+					activated = pos.BestPrice >= pos.EntryPrice*(1.0+pos.TrailingActivationPct/100.0)
+				}
+				if activated {
+					trailStop := pos.BestPrice * (1.0 - pos.TrailingPct/100.0)
+					if price <= trailStop {
+						reason = fmt.Sprintf("触发 %.1f%% 移动止盈", pos.TrailingPct)
+						execPrice = price
+					}
+				}
 			}
 		}
 	}
@@ -445,7 +529,7 @@ func (p *PaperExecutor) checkPositionStop(key string, price float64, cfg config.
 	delete(p.positions, key)
 	p.mu.Unlock()
 
-	rec := p.finalizeClose(*pos, price, reason, cfg)
+	rec := p.finalizeClose(*pos, execPrice, reason, cfg)
 	if p.onClosed != nil {
 		p.onClosed(rec)
 	}

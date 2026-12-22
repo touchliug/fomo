@@ -125,6 +125,24 @@ func (c *Client) Get24hTickers(ctx context.Context) ([]market.Ticker24h, error) 
 	return out, nil
 }
 
+// GetFundingRates fetches current perpetual funding rates for all symbols in a single lightweight call.
+func (c *Client) GetFundingRates(ctx context.Context) (map[string]float64, error) {
+	var raw []struct {
+		Symbol          string `json:"symbol"`
+		LastFundingRate string `json:"lastFundingRate"`
+	}
+	if err := c.getJSON(ctx, "/fapi/v1/premiumIndex", nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(raw))
+	for _, r := range raw {
+		if r.Symbol != "" {
+			out[r.Symbol] = parseFloat(r.LastFundingRate)
+		}
+	}
+	return out, nil
+}
+
 // GetKlines fetches historical candlesticks for a symbol and interval (e.g. "1m", "30m", "1d").
 func (c *Client) GetKlines(ctx context.Context, symbol, interval string, limit int) ([]market.Candle, error) {
 	q := url.Values{}
@@ -188,11 +206,30 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 418 {
 			lastErr = fmt.Errorf("binance rate limited (%d): %s", resp.StatusCode, string(body))
+			wait := time.Duration(attempt+2) * time.Second
+			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+				if sec, convErr := strconv.Atoi(ra); convErr == nil && sec > 0 {
+					if sec > 60 {
+						sec = 60
+					}
+					wait = time.Duration(sec) * time.Second
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Duration(attempt+2) * time.Second):
+			case <-time.After(wait):
 				continue
+			}
+		}
+		if wStr := resp.Header.Get("X-MBX-USED-WEIGHT-1M"); wStr != "" {
+			if used, convErr := strconv.Atoi(strings.TrimSpace(wStr)); convErr == nil && used >= 1800 {
+				// Proactively pace requests before hitting Binance's 2400/min hard ban threshold.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(800 * time.Millisecond):
+				}
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -171,4 +171,10 @@ func TestPaperExecutorMovingLimitAndManualClose(t *testing.T) {
 	if exec.OpenCount() != 1 {
 		t.Fatalf("expected manual-close position to remain open on profit")
 	}
+
+	// Intrabar wick hits StopLoss (2025 * 1.025 = 2075.625) even though close recovers to 2010 -> must stop out!
+	exec.OnPriceRange("ETHUSDT", 2010.0, 2080.0, 2005.0, cfg)
+	if exec.OpenCount() != 0 {
+		t.Fatalf("expected intrabar wick stop-loss to close position")
+	}
 }
