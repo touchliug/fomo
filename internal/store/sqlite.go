@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -33,24 +34,31 @@ type SignalRecord struct {
 }
 
 type OrderRecord struct {
-	ID           int64      `json:"id"`
-	OrderID      string     `json:"order_id"`
-	Mode         string     `json:"mode"` // paper | live
-	Symbol       string     `json:"symbol"`
-	Strategy     string     `json:"strategy"`
-	Side         string     `json:"side"` // BUY | SELL
-	EntryPrice   float64    `json:"entry_price"`
-	Quantity     float64    `json:"quantity"`
-	NotionalUSDT float64    `json:"notional_usdt"`
-	StopLoss     float64    `json:"stop_loss"`
-	TakeProfit   float64    `json:"take_profit"`
-	Status       string     `json:"status"` // OPEN | CLOSED | CANCELLED
-	ClosePrice   float64    `json:"close_price"`
-	CloseReason  string     `json:"close_reason"`
-	RealizedPnL  float64    `json:"realized_pnl"`
-	FeeUSDT      float64    `json:"fee_usdt"`
-	OpenedAt     time.Time  `json:"opened_at"`
-	ClosedAt     *time.Time `json:"closed_at,omitempty"`
+	ID            int64      `json:"id"`
+	OrderID       string     `json:"order_id"`
+	Mode          string     `json:"mode"` // paper | live
+	Symbol        string     `json:"symbol"`
+	Strategy      string     `json:"strategy"`
+	Side          string     `json:"side"`          // BUY | SELL
+	PositionSide  string     `json:"position_side"` // LONG | SHORT (Hedge Mode)
+	StopOrderID   string     `json:"stop_order_id"`
+	ManualClose   bool       `json:"manual_close"`
+	EntryPrice    float64    `json:"entry_price"`
+	Quantity      float64    `json:"quantity"`
+	NotionalUSDT  float64    `json:"notional_usdt"`
+	StopLoss      float64    `json:"stop_loss"`
+	TakeProfit    float64    `json:"take_profit"`
+	StopLossPct   float64    `json:"stop_loss_pct"`
+	TakeProfitPct float64    `json:"take_profit_pct"`
+	TrailingPct   float64    `json:"trailing_pct"`
+	BestPrice     float64    `json:"best_price"`
+	Status        string     `json:"status"` // OPEN | CLOSED | CANCELLED
+	ClosePrice    float64    `json:"close_price"`
+	CloseReason   string     `json:"close_reason"`
+	RealizedPnL   float64    `json:"realized_pnl"`
+	FeeUSDT       float64    `json:"fee_usdt"`
+	OpenedAt      time.Time  `json:"opened_at"`
+	ClosedAt      *time.Time `json:"closed_at,omitempty"`
 }
 
 func Open(dbPath string) (*Store, error) {
@@ -125,11 +133,18 @@ CREATE TABLE IF NOT EXISTS orders (
 	symbol TEXT NOT NULL,
 	strategy TEXT NOT NULL,
 	side TEXT NOT NULL,
+	position_side TEXT NOT NULL DEFAULT '',
+	stop_order_id TEXT NOT NULL DEFAULT '',
+	manual_close INTEGER NOT NULL DEFAULT 0,
 	entry_price REAL NOT NULL,
 	quantity REAL NOT NULL,
 	notional_usdt REAL NOT NULL,
 	stop_loss REAL NOT NULL,
 	take_profit REAL NOT NULL,
+	stop_loss_pct REAL NOT NULL DEFAULT 0,
+	take_profit_pct REAL NOT NULL DEFAULT 0,
+	trailing_pct REAL NOT NULL DEFAULT 0,
+	best_price REAL NOT NULL DEFAULT 0,
 	status TEXT NOT NULL,
 	close_price REAL NOT NULL DEFAULT 0,
 	close_reason TEXT NOT NULL DEFAULT '',
@@ -140,24 +155,50 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, opened_at DESC);
 `
-	_, err := s.db.Exec(ddl)
-	return err
+	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+
+	// Backward-compatible migrations for existing databases.
+	alters := []string{
+		`ALTER TABLE orders ADD COLUMN stop_loss_pct REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN take_profit_pct REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN trailing_pct REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN best_price REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN position_side TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN stop_order_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN manual_close INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alters {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("migrate %s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) SaveOverrides(cfg config.Config) error {
 	wl := append([]string(nil), cfg.Trading.DailyWatchlist.Symbols...)
 	ov := config.RuntimeOverrides{
-		RunMode:               &cfg.RunMode,
-		AutoOrder:             &cfg.AutoOrder,
-		StopLossPct:           &cfg.Trading.StopLossPct,
-		TakeProfitPct:         &cfg.Trading.TakeProfitPct,
-		Tier1OrderUSDT:        &cfg.Trading.Pin.Tier1OrderUSDT,
-		Tier2OrderUSDT:        &cfg.Trading.Pin.Tier2OrderUSDT,
-		MaxNegativeStars:      &cfg.Trading.Pin.MaxNegativeStars,
-		ETHSpreadUSDT:         &cfg.Trading.ETH.UnilateralSpreadUSDT,
-		ETHOrderQty:           &cfg.Trading.ETH.OrderQtyETH,
-		WatchlistSymbols:      &wl,
-		AutoLimitTier2Enabled: &cfg.Trading.DailyWatchlist.AutoLimitTier2Enabled,
+		RunMode:                 &cfg.RunMode,
+		AutoOrder:               &cfg.AutoOrder,
+		StopLossPct:             &cfg.Trading.StopLossPct,
+		TakeProfitPct:           &cfg.Trading.TakeProfitPct,
+		Tier1OrderUSDT:          &cfg.Trading.Pin.Tier1OrderUSDT,
+		Tier2OrderUSDT:          &cfg.Trading.Pin.Tier2OrderUSDT,
+		MaxNegativeStars:        &cfg.Trading.Pin.MaxNegativeStars,
+		MaxSingleOrderUSDT:      &cfg.Risk.MaxSingleOrderUSDT,
+		ETHEnabled:              &cfg.Trading.ETH.Enabled,
+		ETHSpreadUSDT:           &cfg.Trading.ETH.UnilateralSpreadUSDT,
+		ETHOrderQty:             &cfg.Trading.ETH.OrderQtyETH,
+		ETHManualLimitEnabled:   &cfg.Trading.ETH.ManualCloseLimitEnabled,
+		ETHManualLimitQty:       &cfg.Trading.ETH.ManualCloseLimitQtyETH,
+		ETHManualRiseSpreadUSDT: &cfg.Trading.ETH.ManualCloseRiseSpreadUSDT,
+		WatchlistSymbols:        &wl,
+		AutoLimitTier2Enabled:   &cfg.Trading.DailyWatchlist.AutoLimitTier2Enabled,
+		AutoLimitRisePct:        &cfg.Trading.DailyWatchlist.AutoLimitRisePct,
+		VolumeDropShortEnabled:  &cfg.Trading.DailyWatchlist.VolumeDropShortEnabled,
+		VolumeDropOrderUSDT:     &cfg.Trading.DailyWatchlist.VolumeDropOrderUSDT,
 	}
 	raw, err := json.Marshal(ov)
 	if err != nil {
@@ -231,12 +272,35 @@ func (s *Store) InsertOrder(o OrderRecord) error {
 	if o.OpenedAt.IsZero() {
 		o.OpenedAt = time.Now().UTC()
 	}
+	if o.PositionSide == "" {
+		if o.Side == "BUY" {
+			o.PositionSide = "LONG"
+		} else {
+			o.PositionSide = "SHORT"
+		}
+	}
+	mc := 0
+	if o.ManualClose {
+		mc = 1
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO orders(order_id, mode, symbol, strategy, side, entry_price, quantity, notional_usdt, stop_loss, take_profit, status, fee_usdt, opened_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		o.OrderID, o.Mode, o.Symbol, o.Strategy, o.Side, o.EntryPrice, o.Quantity, o.NotionalUSDT,
-		o.StopLoss, o.TakeProfit, o.Status, o.FeeUSDT, o.OpenedAt.UTC(),
+		`INSERT INTO orders(order_id, mode, symbol, strategy, side, position_side, stop_order_id, manual_close, entry_price, quantity, notional_usdt, stop_loss, take_profit, stop_loss_pct, take_profit_pct, trailing_pct, best_price, status, fee_usdt, opened_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.OrderID, o.Mode, o.Symbol, o.Strategy, o.Side, o.PositionSide, o.StopOrderID, mc,
+		o.EntryPrice, o.Quantity, o.NotionalUSDT,
+		o.StopLoss, o.TakeProfit, o.StopLossPct, o.TakeProfitPct, o.TrailingPct, o.BestPrice,
+		o.Status, o.FeeUSDT, o.OpenedAt.UTC(),
 	)
+	return err
+}
+
+func (s *Store) UpdateOrderStopID(orderID, stopOrderID string) error {
+	_, err := s.db.Exec(`UPDATE orders SET stop_order_id=? WHERE order_id=?`, stopOrderID, orderID)
+	return err
+}
+
+func (s *Store) UpdateOrderBestPrice(orderID string, bestPrice float64) error {
+	_, err := s.db.Exec(`UPDATE orders SET best_price=? WHERE order_id=? AND status='OPEN'`, bestPrice, orderID)
 	return err
 }
 
@@ -250,7 +314,7 @@ func (s *Store) CloseOrder(orderID string, closePrice float64, reason string, re
 
 func (s *Store) OpenOrders(mode string) ([]OrderRecord, error) {
 	rows, err := s.db.Query(
-		`SELECT id, order_id, mode, symbol, strategy, side, entry_price, quantity, notional_usdt, stop_loss, take_profit, status, close_price, close_reason, realized_pnl, fee_usdt, opened_at, closed_at
+		`SELECT id, order_id, mode, symbol, strategy, side, position_side, stop_order_id, manual_close, entry_price, quantity, notional_usdt, stop_loss, take_profit, stop_loss_pct, take_profit_pct, trailing_pct, best_price, status, close_price, close_reason, realized_pnl, fee_usdt, opened_at, closed_at
 		 FROM orders WHERE status='OPEN' AND (?='' OR mode=?) ORDER BY opened_at DESC`,
 		mode, mode,
 	)
@@ -266,7 +330,7 @@ func (s *Store) RecentOrders(limit int) ([]OrderRecord, error) {
 		limit = 30
 	}
 	rows, err := s.db.Query(
-		`SELECT id, order_id, mode, symbol, strategy, side, entry_price, quantity, notional_usdt, stop_loss, take_profit, status, close_price, close_reason, realized_pnl, fee_usdt, opened_at, closed_at
+		`SELECT id, order_id, mode, symbol, strategy, side, position_side, stop_order_id, manual_close, entry_price, quantity, notional_usdt, stop_loss, take_profit, stop_loss_pct, take_profit_pct, trailing_pct, best_price, status, close_price, close_reason, realized_pnl, fee_usdt, opened_at, closed_at
 		 FROM orders ORDER BY opened_at DESC LIMIT ?`, limit,
 	)
 	if err != nil {
@@ -294,13 +358,24 @@ func scanOrders(rows *sql.Rows) ([]OrderRecord, error) {
 	for rows.Next() {
 		var o OrderRecord
 		var closedAt sql.NullTime
+		var mc int
 		if err := rows.Scan(
 			&o.ID, &o.OrderID, &o.Mode, &o.Symbol, &o.Strategy, &o.Side,
+			&o.PositionSide, &o.StopOrderID, &mc,
 			&o.EntryPrice, &o.Quantity, &o.NotionalUSDT, &o.StopLoss, &o.TakeProfit,
+			&o.StopLossPct, &o.TakeProfitPct, &o.TrailingPct, &o.BestPrice,
 			&o.Status, &o.ClosePrice, &o.CloseReason, &o.RealizedPnL, &o.FeeUSDT,
 			&o.OpenedAt, &closedAt,
 		); err != nil {
 			return nil, err
+		}
+		o.ManualClose = mc != 0
+		if o.PositionSide == "" {
+			if o.Side == "BUY" {
+				o.PositionSide = "LONG"
+			} else {
+				o.PositionSide = "SHORT"
+			}
 		}
 		if closedAt.Valid {
 			t := closedAt.Time

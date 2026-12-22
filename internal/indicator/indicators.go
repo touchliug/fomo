@@ -3,6 +3,7 @@ package indicator
 import (
 	"math"
 	"sort"
+	"sync"
 
 	"fomo/internal/market"
 )
@@ -86,12 +87,23 @@ func Pin2KDownAmp(prev, cur market.Candle) float64 {
 	return (prev.Open - low) / prev.Open * 100.0
 }
 
-// Cur1mSurgeBodyPct returns the current 1m upward excursion (High - Open) / Open * 100, or downward if negative.
+// Cur1mBodyPct returns the current 1m absolute close-open body percentage.
 func Cur1mBodyPct(cur market.Candle) float64 {
 	if cur.Open <= 0 {
 		return 0
 	}
 	return math.Abs(cur.Close-cur.Open) / cur.Open * 100.0
+}
+
+// Cur1mExcursionPct returns the single-bar directional excursion amplitude:
+// (High - Open) / Open * 100 for upward spikes (isShort=true),
+// (Open - Low) / Open * 100 for downward spikes (isShort=false).
+// Matches screenshot verification: AGTUSDT 3.63% and DRIFTUSDT 4.93%.
+func Cur1mExcursionPct(cur market.Candle, isShort bool) float64 {
+	if isShort {
+		return Pin1KUpAmp(cur)
+	}
+	return Pin1KDownAmp(cur)
 }
 
 // PinTipPositionUp returns (price - cur.Open) / (cur.High - cur.Open), clamped to [0, 1].
@@ -313,4 +325,46 @@ func NearestAbove(price float64, levels []LevelCluster) (LevelCluster, bool) {
 		}
 	}
 	return best, found
+}
+
+type srCacheEntry struct {
+	version     uint64
+	pivotSpan   int
+	clusterPct  float64
+	supports    []LevelCluster
+	resistances []LevelCluster
+}
+
+// SRCache memoizes 30m support/resistance clusters per symbol until Closed30mVersion or parameters change.
+type SRCache struct {
+	mu      sync.RWMutex
+	entries map[string]srCacheEntry
+}
+
+func NewSRCache() *SRCache {
+	return &SRCache{entries: make(map[string]srCacheEntry)}
+}
+
+func (c *SRCache) GetOrCompute(symbol string, version uint64, closed30m []market.Candle, pivotSpan int, clusterPct float64) ([]LevelCluster, []LevelCluster) {
+	if c == nil || version == 0 || symbol == "" {
+		return ClusterSupportResistance(closed30m, pivotSpan, clusterPct)
+	}
+	c.mu.RLock()
+	if ent, ok := c.entries[symbol]; ok && ent.version == version && ent.pivotSpan == pivotSpan && ent.clusterPct == clusterPct {
+		c.mu.RUnlock()
+		return ent.supports, ent.resistances
+	}
+	c.mu.RUnlock()
+
+	supports, resistances := ClusterSupportResistance(closed30m, pivotSpan, clusterPct)
+	c.mu.Lock()
+	c.entries[symbol] = srCacheEntry{
+		version:     version,
+		pivotSpan:   pivotSpan,
+		clusterPct:  clusterPct,
+		supports:    supports,
+		resistances: resistances,
+	}
+	c.mu.Unlock()
+	return supports, resistances
 }

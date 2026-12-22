@@ -15,11 +15,13 @@ import (
 type PinEngine struct {
 	mu           sync.Mutex
 	lastAlertMap map[string]time.Time
+	srCache      *indicator.SRCache
 }
 
 func NewPinEngine() *PinEngine {
 	return &PinEngine{
 		lastAlertMap: make(map[string]time.Time),
+		srCache:      indicator.NewSRCache(),
 	}
 }
 
@@ -36,20 +38,26 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 		now = time.Now().UTC()
 	}
 
+	minAmp1K := pinCfg.MinAmp1KPct
+	minAmp2K := pinCfg.MinAmp2KPct
+	if pinCfg.HighPriceThreshold > 0 && snap.Price > pinCfg.HighPriceThreshold && pinCfg.HighPriceMinAmpPct > 0 {
+		minAmp1K = pinCfg.HighPriceMinAmpPct
+		minAmp2K = pinCfg.HighPriceMinAmpPct
+	}
+
 	var out []Signal
 
 	// 1. Upward spike -> SHORT candidate
 	if pinCfg.AllowShort {
 		amp1k := indicator.Pin1KUpAmp(cur)
-		if amp1k >= pinCfg.MinAmp1KPct && e.allowAlert(snap.Symbol, SignalPin1KUp, now, pinCfg.AlertDebounceSeconds) {
+		if amp1k >= minAmp1K && e.allowAlert(snap.Symbol, SignalPin1KUp, now, pinCfg.AlertDebounceSeconds) {
 			sig := e.buildPinSignal(snap, cfg, SignalPin1KUp, "[Pin 1K 上涨振幅警报]", "SELL", amp1k, false)
 			out = append(out, sig)
 		}
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KUpAmp(prev, cur)
-			// Trigger 2K if it meets threshold and meaningfully extends beyond 1K (or 1K alone wasn't >= threshold)
-			if amp2k >= pinCfg.MinAmp2KPct && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KUp, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KUp, now, pinCfg.AlertDebounceSeconds) {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KUp, "[Pin 2K 上涨振幅警报]", "SELL", amp2k, true)
 				out = append(out, sig)
 			}
@@ -59,14 +67,14 @@ func (e *PinEngine) Evaluate(snap market.Snapshot, cfg config.Config) []Signal {
 	// 2. Downward spike -> LONG candidate
 	if pinCfg.AllowLong {
 		amp1k := indicator.Pin1KDownAmp(cur)
-		if amp1k >= pinCfg.MinAmp1KPct && e.allowAlert(snap.Symbol, SignalPin1KDown, now, pinCfg.AlertDebounceSeconds) {
+		if amp1k >= minAmp1K && e.allowAlert(snap.Symbol, SignalPin1KDown, now, pinCfg.AlertDebounceSeconds) {
 			sig := e.buildPinSignal(snap, cfg, SignalPin1KDown, "[Pin 1K 下跌振幅警报]", "BUY", amp1k, false)
 			out = append(out, sig)
 		}
 		if len(snap.Closed1m) > 0 {
 			prev := snap.Closed1m[len(snap.Closed1m)-1]
 			amp2k := indicator.Pin2KDownAmp(prev, cur)
-			if amp2k >= pinCfg.MinAmp2KPct && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KDown, now, pinCfg.AlertDebounceSeconds) {
+			if amp2k >= minAmp2K && amp2k > amp1k+0.5 && e.allowAlert(snap.Symbol, SignalPin2KDown, now, pinCfg.AlertDebounceSeconds) {
 				sig := e.buildPinSignal(snap, cfg, SignalPin2KDown, "[Pin 2K 下跌振幅警报]", "BUY", amp2k, true)
 				out = append(out, sig)
 			}
@@ -119,7 +127,7 @@ func (e *PinEngine) buildPinSignal(
 		AmplitudePct:   amp,
 		Change24hPct:   snap.Ticker24h.PriceChangePc,
 		TodayChangePc:  todayChg,
-		Cur1mBodyPct:   indicator.Cur1mBodyPct(cur),
+		Cur1mBodyPct:   indicator.Cur1mExcursionPct(cur, isShort),
 		Is2KComposite:  is2K,
 		VolCenterPct:   indicator.VolumeCenterPct(cur),
 		PrevMin24hHigh: snap.PrevMin24hHigh,
@@ -172,10 +180,20 @@ func (e *PinEngine) buildPinSignal(
 					"来源: 上一根已收线3m · M7>M14 (%s / %s)\n顺势上涨，开空风险-1",
 					fmtPx(m7), fmtPx(m14),
 				))
+			} else if isShort && m7 < m14 {
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
+					"来源: 上一根已收线3m · M7<M14 (%s / %s)\n反弹候选，不仅凭均线+1",
+					fmtPx(m7), fmtPx(m14),
+				))
 			} else if !isShort && m7 < m14 {
 				sig.NegStars--
 				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
 					"来源: 上一根已收线3m · M7<M14 (%s / %s)\n顺势下跌，开多风险-1",
+					fmtPx(m7), fmtPx(m14),
+				))
+			} else if !isShort && m7 > m14 {
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
+					"来源: 上一根已收线3m · M7>M14 (%s / %s)\n回调候选，不仅凭均线+1",
 					fmtPx(m7), fmtPx(m14),
 				))
 			}
@@ -184,8 +202,8 @@ func (e *PinEngine) buildPinSignal(
 
 	// Factor 3: Closed 30m historical support / resistance clusters
 	if len(snap.Closed30m) >= 10 {
-		supports, resistances := indicator.ClusterSupportResistance(
-			snap.Closed30m, pinCfg.ResistancePivotSpan, pinCfg.ResistanceClusterPct,
+		supports, resistances := e.srCache.GetOrCompute(
+			snap.Symbol, snap.Closed30mVersion, snap.Closed30m, pinCfg.ResistancePivotSpan, pinCfg.ResistanceClusterPct,
 		)
 		if sup, ok := indicator.NearestBelow(price, supports); ok {
 			s := sup
@@ -216,6 +234,14 @@ func (e *PinEngine) buildPinSignal(
 					sig.Reasons = append(sig.Reasons, msg)
 				}
 			}
+			// False breakout rejection: high pierced 30m resistance, but current price fell back below it (+1 star for SHORT)
+			if sig.Resistance30m != nil && cur.High > sig.Resistance30m.Price && price < sig.Resistance30m.Price {
+				sig.PosStars++
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
+					"来源: 已收线30m历史压力 %s (%d次确认)\n冲过压力后回到其下 · 开空支持+1",
+					fmtPx(sig.Resistance30m.Price), sig.Resistance30m.Confirmations,
+				))
+			}
 		} else {
 			if brokenSup, ok := indicator.NearestAbove(price, supports); ok {
 				originPrice := cur.Open
@@ -230,19 +256,43 @@ func (e *PinEngine) buildPinSignal(
 					))
 				}
 			}
+			// False breakdown bounce: low pierced 30m support, but current price recovered above it (+1 star for LONG)
+			if sig.Support30m != nil && cur.Low < sig.Support30m.Price && price > sig.Support30m.Price {
+				sig.PosStars++
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf(
+					"来源: 已收线30m历史支撑 %s (%d次确认)\n跌破支撑后回到其上 · 开多支持+1",
+					fmtPx(sig.Support30m.Price), sig.Support30m.Confirmations,
+				))
+			}
 		}
 	}
 
-	// Factor 4: Consecutive momentum exhaustion ("2涨后上涨，开空+1星" / "2跌后下跌，开多+1星")
+	// Factor 4: Consecutive momentum exhaustion ("2涨后上涨" / "3涨后上涨" -> +1 star, or reverse warning)
 	if len(snap.Closed1m) >= 2 {
-		c1 := snap.Closed1m[len(snap.Closed1m)-1]
-		c2 := snap.Closed1m[len(snap.Closed1m)-2]
-		if isShort && c2.Close > c2.Open && c1.Close > c1.Open && cur.Close > cur.Open {
-			sig.PosStars++
-			sig.Reasons = append(sig.Reasons, "2涨后上涨，开空+1星")
-		} else if !isShort && c2.Close < c2.Open && c1.Close < c1.Open && cur.Close < cur.Open {
-			sig.PosStars++
-			sig.Reasons = append(sig.Reasons, "2跌后下跌，开多+1星")
+		upStreak := countStreak(snap.Closed1m, true)
+		downStreak := countStreak(snap.Closed1m, false)
+		if isShort && cur.Close > cur.Open {
+			if upStreak >= 2 {
+				sig.PosStars++
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf("%d涨后上涨，开空+1星", upStreak))
+			} else if downStreak >= 2 {
+				resNote := "暂无"
+				if sig.Resistance30m != nil {
+					resNote = fmt.Sprintf("%s (%d次确认)", fmtPx(sig.Resistance30m.Price), sig.Resistance30m.Confirmations)
+				}
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf("%d跌后上涨，注意压力位 %s", downStreak, resNote))
+			}
+		} else if !isShort && cur.Close < cur.Open {
+			if downStreak >= 2 {
+				sig.PosStars++
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf("%d跌后下跌，开多+1星", downStreak))
+			} else if upStreak >= 2 {
+				supNote := "暂无"
+				if sig.Support30m != nil {
+					supNote = fmt.Sprintf("%s (%d次确认)", fmtPx(sig.Support30m.Price), sig.Support30m.Confirmations)
+				}
+				sig.Reasons = append(sig.Reasons, fmt.Sprintf("%d涨后下跌，注意支撑位 %s", upStreak, supNote))
+			}
 		}
 	}
 
@@ -258,6 +308,10 @@ func (e *PinEngine) buildPinSignal(
 	}
 
 	// Informational Reference (non-blocking): 10m M14 / BOLL Mid cross base price
+	crossRefPct := pinCfg.CrossRefPctThreshold
+	if pinCfg.HighPriceThreshold > 0 && price > pinCfg.HighPriceThreshold && pinCfg.HighPriceCrossRefPct > 0 {
+		crossRefPct = pinCfg.HighPriceCrossRefPct
+	}
 	if basePx, ok := indicator.FindLatest10mCrossBase(snap.Closed10m, isShort); ok && basePx > 0 {
 		var distPct float64
 		var dirLabel string
@@ -268,9 +322,9 @@ func (e *PinEngine) buildPinSignal(
 			distPct = (basePx - price) / basePx * 100.0
 			dirLabel = "下跌"
 		}
-		statusTxt := fmt.Sprintf("未达到%.0f%%参考幅度", pinCfg.CrossRefPctThreshold)
-		if distPct >= pinCfg.CrossRefPctThreshold {
-			statusTxt = fmt.Sprintf("达到%.0f%%参考幅度", pinCfg.CrossRefPctThreshold)
+		statusTxt := fmt.Sprintf("未达到%.0f%%参考幅度", crossRefPct)
+		if distPct >= crossRefPct {
+			statusTxt = fmt.Sprintf("达到%.0f%%参考幅度", crossRefPct)
 		}
 		crossName := "金叉"
 		if !isShort {
@@ -288,4 +342,24 @@ func (e *PinEngine) buildPinSignal(
 	}
 
 	return sig
+}
+
+func countStreak(bars []market.Candle, bullish bool) int {
+	n := 0
+	for i := len(bars) - 1; i >= 0; i-- {
+		if bullish {
+			if bars[i].Close > bars[i].Open {
+				n++
+			} else {
+				break
+			}
+		} else {
+			if bars[i].Close < bars[i].Open {
+				n++
+			} else {
+				break
+			}
+		}
+	}
+	return n
 }

@@ -2,10 +2,17 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"io/fs"
 	"log"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"fomo/internal/config"
@@ -13,16 +20,18 @@ import (
 	"fomo/internal/market"
 	"fomo/internal/notify"
 	"fomo/internal/store"
+	"fomo/web"
 )
 
 // Server exposes lightweight REST endpoints for dashboards, scripts, and future Web/App clients.
 type Server struct {
-	addr   string
-	cfgMgr *config.Manager
-	hub    *market.Hub
-	paper  *execution.PaperExecutor
-	store  *store.Store
-	router *notify.CommandRouter
+	addr         string
+	cfgMgr       *config.Manager
+	hub          *market.Hub
+	paper        *execution.PaperExecutor
+	execProvider func() execution.Executor
+	store        *store.Store
+	router       *notify.CommandRouter
 }
 
 func NewServer(addr string, cfgMgr *config.Manager, hub *market.Hub, paper *execution.PaperExecutor, st *store.Store, router *notify.CommandRouter) *Server {
@@ -36,17 +45,55 @@ func NewServer(addr string, cfgMgr *config.Manager, hub *market.Hub, paper *exec
 	}
 }
 
-func (s *Server) Run(ctx context.Context) error {
+func (s *Server) SetExecutorProvider(fn func() execution.Executor) {
+	s.execProvider = fn
+}
+
+func (s *Server) activeExec() execution.Executor {
+	if s.execProvider != nil {
+		if e := s.execProvider(); e != nil {
+			return e
+		}
+	}
+	return s.paper
+}
+
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/positions", s.handlePositions)
+	mux.HandleFunc("GET /api/limits", s.handleLimits)
 	mux.HandleFunc("GET /api/signals", s.handleSignals)
 	mux.HandleFunc("GET /api/orders", s.handleOrders)
 	mux.HandleFunc("POST /api/command", s.handleCommand)
 
+	if distFS, err := web.DistFS(); err == nil {
+		fileSrv := http.FileServer(http.FS(distFS))
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.NotFound(w, r)
+				return
+			}
+			cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+			if cleanPath == "" || cleanPath == "." {
+				cleanPath = "index.html"
+			}
+			if _, err := fs.Stat(distFS, cleanPath); err != nil {
+				// SPA fallback for client-side routes
+				r.URL.Path = "/"
+			}
+			fileSrv.ServeHTTP(w, r)
+		})
+	} else {
+		log.Printf("[API] warning: embedded frontend unavailable: %v", err)
+	}
+	return mux
+}
+
+func (s *Server) Run(ctx context.Context) error {
 	srv := &http.Server{
 		Addr:              s.addr,
-		Handler:           mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -69,22 +116,25 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.cfgMgr.Get()
 	startOfDay := time.Now().UTC().Truncate(24 * time.Hour)
 	pnl, wins, closedCount, _ := s.store.DailyRealizedPnL(startOfDay, string(cfg.RunMode))
+	exec := s.activeExec()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary":        cfg.SummaryLine(),
-		"config":         cfg,
-		"tracked_count":  s.hub.TrackedCount(),
-		"ready_20d":      s.hub.Ready20dCount(),
-		"last_ws_update": s.hub.LastWSUpdate(),
-		"open_positions": s.paper.OpenCount(),
-		"daily_pnl":      pnl,
-		"daily_wins":     wins,
-		"daily_closed":   closedCount,
+		"summary":         cfg.SummaryLine(),
+		"config":          cfg,
+		"tracked_count":   s.hub.TrackedCount(),
+		"ready_20d":       s.hub.Ready20dCount(),
+		"last_ws_update":  s.hub.LastWSUpdate(),
+		"open_positions":  exec.OpenCount(),
+		"open_limits":     len(exec.OpenLimitOrders()),
+		"live_configured": cfg.Exchange.APIKey != "" && cfg.Exchange.APISecret != "",
+		"daily_pnl":       pnl,
+		"daily_wins":      wins,
+		"daily_closed":    closedCount,
 	})
 }
 
 func (s *Server) handlePositions(w http.ResponseWriter, _ *http.Request) {
-	positions := s.paper.Positions()
+	positions := s.activeExec().Positions()
 	type posView struct {
 		execution.Position
 		MarkPrice     float64 `json:"mark_price"`
@@ -100,6 +150,29 @@ func (s *Server) handlePositions(w http.ResponseWriter, _ *http.Request) {
 			MarkPrice:     mark,
 			UnrealizedPnL: upnl,
 			UnrealizedPct: pct,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleLimits(w http.ResponseWriter, _ *http.Request) {
+	limits := s.activeExec().OpenLimitOrders()
+	type limitView struct {
+		execution.LimitOrder
+		MarkPrice   float64 `json:"mark_price"`
+		DistancePct float64 `json:"distance_pct"`
+	}
+	out := make([]limitView, 0, len(limits))
+	for _, lo := range limits {
+		mark, _ := s.hub.LastPrice(lo.Symbol)
+		dist := 0.0
+		if mark > 0 {
+			dist = (lo.Price - mark) / mark * 100.0
+		}
+		out = append(out, limitView{
+			LimitOrder:  lo,
+			MarkPrice:   mark,
+			DistancePct: dist,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -132,6 +205,28 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
+	// CSRF protection: require application/json so browser simple cross-site requests cannot invoke commands.
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
+		return
+	}
+
+	// Reject cross-origin browser requests.
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isSameOrigin(origin, r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden origin"})
+		return
+	}
+
+	// Optional bearer/header token check when api.auth_token is configured.
+	if token := strings.TrimSpace(s.cfgMgr.Get().API.AuthToken); token != "" {
+		if !matchAuthToken(r, token) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+	}
+
 	var body struct {
 		Command string `json:"command"`
 	}
@@ -141,6 +236,39 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := s.router.Handle(r.Context(), body.Command)
 	writeJSON(w, http.StatusOK, map[string]string{"reply": reply})
+}
+
+func isSameOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	oh, op, err1 := net.SplitHostPort(u.Host)
+	rh, rp, err2 := net.SplitHostPort(reqHost)
+	if err1 != nil {
+		oh, op = u.Host, ""
+	}
+	if err2 != nil {
+		rh, rp = reqHost, ""
+	}
+	isLoopback := func(h string) bool {
+		return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
+	}
+	return op == rp && isLoopback(oh) && isLoopback(rh)
+}
+
+func matchAuthToken(r *http.Request, expected string) bool {
+	got := strings.TrimSpace(r.Header.Get("X-API-Token"))
+	if got == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			got = strings.TrimSpace(auth[7:])
+		}
+	}
+	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -5,7 +5,9 @@ bin/
 *.so
 *.dylib
 
-# SQLite transient WAL/SHM files (keep data/fomo.db tracked)
+# Local secrets / runtime config & SQLite databases (keep config.example.yaml tracked)
+configs/config.yaml
+data/*.db
 *.db-wal
 *.db-shm
 
@@ -14,3 +16,6 @@ bin/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Frontend dependencies
+web/node_modules/

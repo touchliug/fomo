@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,11 +22,48 @@ type WSHandler struct {
 	OnKline1m func(symbol string, candle market.Candle, eventTime time.Time)
 }
 
+type wsShard struct {
+	name    string
+	mu      sync.Mutex
+	streams []string
+	subCh   chan []string
+}
+
+func (s *wsShard) snapshotStreams() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.streams))
+	copy(out, s.streams)
+	return out
+}
+
+func (s *wsShard) tryAdd(newStreams []string, maxCap int) bool {
+	s.mu.Lock()
+	if len(s.streams)+len(newStreams) > maxCap {
+		s.mu.Unlock()
+		return false
+	}
+	s.streams = append(s.streams, newStreams...)
+	s.mu.Unlock()
+	select {
+	case s.subCh <- newStreams:
+	default:
+	}
+	return true
+}
+
 type WSManager struct {
 	wsBaseURL         string
 	proxyURL          string
 	maxStreamsPerConn int
 	handler           WSHandler
+
+	mu         sync.Mutex
+	runCtx     context.Context
+	subscribed map[string]bool
+	shards     []*wsShard
+	wg         sync.WaitGroup
+	reqID      atomic.Int64
 }
 
 func NewWSManager(wsBaseURL, proxyURL string, maxStreamsPerConn int, handler WSHandler) *WSManager {
@@ -37,42 +75,91 @@ func NewWSManager(wsBaseURL, proxyURL string, maxStreamsPerConn int, handler WSH
 		proxyURL:          strings.TrimSpace(proxyURL),
 		maxStreamsPerConn: maxStreamsPerConn,
 		handler:           handler,
+		subscribed:        make(map[string]bool),
 	}
 }
 
 // Run starts the global !miniTicker@arr stream plus sharded <symbol>@kline_1m streams until ctx is canceled.
 func (m *WSManager) Run(ctx context.Context, symbols []string) {
-	var wg sync.WaitGroup
+	m.mu.Lock()
+	m.runCtx = ctx
+	m.mu.Unlock()
 
 	// 1. All-market miniTicker stream
-	wg.Add(1)
+	miniShard := &wsShard{
+		name:    "miniTicker",
+		streams: []string{"!miniTicker@arr"},
+		subCh:   make(chan []string, 8),
+	}
+	m.wg.Add(1)
 	go func() {
-		defer wg.Done()
-		m.runStreamLoop(ctx, "miniTicker", []string{"!miniTicker@arr"})
+		defer m.wg.Done()
+		m.runShardLoop(ctx, miniShard)
 	}()
 
 	// 2. Sharded 1m kline streams
-	streams := make([]string, 0, len(symbols))
+	m.SubscribeSymbols(symbols...)
+
+	m.wg.Wait()
+}
+
+// SubscribeSymbols dynamically subscribes additional symbols to <symbol>@kline_1m without restarting WSManager.
+func (m *WSManager) SubscribeSymbols(symbols ...string) {
+	m.mu.Lock()
+	var toAdd []string
 	for _, s := range symbols {
-		streams = append(streams, strings.ToLower(s)+"@kline_1m")
-	}
-	shardIdx := 0
-	for i := 0; i < len(streams); i += m.maxStreamsPerConn {
-		end := i + m.maxStreamsPerConn
-		if end > len(streams) {
-			end = len(streams)
+		sym := strings.ToUpper(strings.TrimSpace(s))
+		if sym == "" || m.subscribed[sym] {
+			continue
 		}
-		shard := streams[i:end]
-		shardIdx++
-		name := fmt.Sprintf("kline1m-shard-%d(%d)", shardIdx, len(shard))
-		wg.Add(1)
-		go func(shardName string, chunk []string) {
-			defer wg.Done()
-			m.runStreamLoop(ctx, shardName, chunk)
-		}(name, shard)
+		m.subscribed[sym] = true
+		toAdd = append(toAdd, strings.ToLower(sym)+"@kline_1m")
+	}
+	if len(toAdd) == 0 {
+		m.mu.Unlock()
+		return
 	}
 
-	wg.Wait()
+	ctx := m.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Try placing into existing shard if capacity allows; otherwise spawn new shard(s).
+	if len(toAdd) <= m.maxStreamsPerConn {
+		for _, sh := range m.shards {
+			if sh.tryAdd(toAdd, m.maxStreamsPerConn) {
+				m.mu.Unlock()
+				log.Printf("[WS %s] dynamically subscribed %d stream(s)", sh.name, len(toAdd))
+				return
+			}
+		}
+	}
+
+	var spawned []*wsShard
+	for i := 0; i < len(toAdd); i += m.maxStreamsPerConn {
+		end := i + m.maxStreamsPerConn
+		if end > len(toAdd) {
+			end = len(toAdd)
+		}
+		chunk := append([]string(nil), toAdd[i:end]...)
+		shardIdx := len(m.shards) + 1
+		sh := &wsShard{
+			name:    fmt.Sprintf("kline1m-shard-%d(%d)", shardIdx, len(chunk)),
+			streams: chunk,
+			subCh:   make(chan []string, 16),
+		}
+		m.shards = append(m.shards, sh)
+		spawned = append(spawned, sh)
+	}
+	for _, sh := range spawned {
+		m.wg.Add(1)
+		go func(shard *wsShard) {
+			defer m.wg.Done()
+			m.runShardLoop(ctx, shard)
+		}(sh)
+	}
+	m.mu.Unlock()
 }
 
 func (m *WSManager) dialer() *websocket.Dialer {
@@ -88,14 +175,39 @@ func (m *WSManager) dialer() *websocket.Dialer {
 	return d
 }
 
-func (m *WSManager) runStreamLoop(ctx context.Context, name string, streams []string) {
-	endpoint := fmt.Sprintf("%s/stream?streams=%s", m.wsBaseURL, strings.Join(streams, "/"))
+// encodeStreamName percent-encodes non-ASCII or space bytes while preserving Binance stream characters (!, @, _).
+func encodeStreamName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || c <= 0x20 || c == '#' || c == '?' || c == '&' || c == '%' {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func (m *WSManager) buildCombinedEndpoint(streams []string) string {
+	encoded := make([]string, len(streams))
+	for i, s := range streams {
+		encoded[i] = encodeStreamName(s)
+	}
+	return fmt.Sprintf("%s/stream?streams=%s", m.wsBaseURL, strings.Join(encoded, "/"))
+}
+
+func (m *WSManager) runShardLoop(ctx context.Context, shard *wsShard) {
+	name := shard.name
 	backoff := time.Second
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		curStreams := shard.snapshotStreams()
+		endpoint := m.buildCombinedEndpoint(curStreams)
 		conn, _, err := m.dialer().DialContext(ctx, endpoint, nil)
 		if err != nil {
 			log.Printf("[WS %s] connect failed: %v (retry in %s)", name, err, backoff)
@@ -110,7 +222,7 @@ func (m *WSManager) runStreamLoop(ctx context.Context, name string, streams []st
 			}
 		}
 
-		log.Printf("[WS %s] connected (%d streams)", name, len(streams))
+		log.Printf("[WS %s] connected (%d streams)", name, len(curStreams))
 		backoff = time.Second
 
 		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -135,6 +247,19 @@ func (m *WSManager) runStreamLoop(ctx context.Context, name string, streams []st
 					return
 				case <-ticker.C:
 					_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				case extra := <-shard.subCh:
+					if len(extra) == 0 {
+						continue
+					}
+					req := map[string]any{
+						"method": "SUBSCRIBE",
+						"params": extra,
+						"id":     m.reqID.Add(1),
+					}
+					_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if err := conn.WriteJSON(req); err != nil {
+						log.Printf("[WS %s] dynamic SUBSCRIBE failed: %v", name, err)
+					}
 				}
 			}
 		}()
@@ -214,8 +339,12 @@ type wsKlineEvent struct {
 
 func (m *WSManager) dispatch(name string, raw []byte) {
 	var env combinedEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil || len(env.Data) == 0 {
-		log.Printf("[WS %s] envelope decode err=%v dataLen=%d", name, err, len(env.Data))
+	if err := json.Unmarshal(raw, &env); err != nil {
+		log.Printf("[WS %s] envelope decode err=%v", name, err)
+		return
+	}
+	if len(env.Data) == 0 {
+		// Control ack frame from dynamic SUBSCRIBE (e.g. {"result":null,"id":1})
 		return
 	}
 	if env.Stream == "!miniTicker@arr" {

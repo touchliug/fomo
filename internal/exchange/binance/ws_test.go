@@ -34,3 +34,16 @@ func TestWSDispatchBinancePayloads(t *testing.T) {
 		t.Fatalf("kline decode failed: sym=%s candle=%+v", gotSym, gotKline)
 	}
 }
+
+func TestEncodeStreamName(t *testing.T) {
+	if got := encodeStreamName("!miniTicker@arr"); got != "!miniTicker@arr" {
+		t.Fatalf("miniTicker should stay verbatim, got %q", got)
+	}
+	if got := encodeStreamName("agtusdt@kline_1m"); got != "agtusdt@kline_1m" {
+		t.Fatalf("ascii kline should stay verbatim, got %q", got)
+	}
+	got := encodeStreamName("龙虾usdt@kline_1m")
+	if got == "龙虾usdt@kline_1m" || got[len(got)-len("usdt@kline_1m"):] != "usdt@kline_1m" {
+		t.Fatalf("expected non-ASCII bytes percent-encoded while preserving suffix, got %q", got)
+	}
+}

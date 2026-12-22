@@ -11,12 +11,17 @@ import (
 type SignalType string
 
 const (
-	SignalPin1KUp       SignalType = "PIN_1K_UP"
-	SignalPin2KUp       SignalType = "PIN_2K_UP"
-	SignalPin1KDown     SignalType = "PIN_1K_DOWN"
-	SignalPin2KDown     SignalType = "PIN_2K_DOWN"
-	SignalStepDown3m    SignalType = "STEP_DOWN_3M"
-	SignalNear30mResist SignalType = "NEAR_30M_RESIST"
+	SignalPin1KUp           SignalType = "PIN_1K_UP"
+	SignalPin2KUp           SignalType = "PIN_2K_UP"
+	SignalPin1KDown         SignalType = "PIN_1K_DOWN"
+	SignalPin2KDown         SignalType = "PIN_2K_DOWN"
+	SignalDailyVolDropShort SignalType = "DAILY_VOL_DROP_SHORT"
+	SignalETHSpreadUp       SignalType = "ETH_SPREAD_UP"
+	SignalETHSpreadDown     SignalType = "ETH_SPREAD_DOWN"
+	SignalStepUp3m          SignalType = "STEP_UP_3M"
+	SignalStepDown3m        SignalType = "STEP_DOWN_3M"
+	SignalNear30mResist     SignalType = "NEAR_30M_RESIST"
+	SignalNear30mSupport    SignalType = "NEAR_30M_SUPPORT"
 )
 
 // Signal represents a strategy event with full diagnostic metrics and star breakdown.
@@ -57,6 +62,7 @@ type Signal struct {
 	BarLow  float64 `json:"bar_low"`
 
 	SuggestedOrderUSDT float64 `json:"suggested_order_usdt"`
+	ManualClose        bool    `json:"manual_close,omitempty"`
 	OrderEligible      bool    `json:"order_eligible"`
 }
 
@@ -109,6 +115,9 @@ func (s Signal) FormatCard(actionNote string) string {
 	default:
 		fmt.Fprintf(&b, "[%s] %s %s\n", ts, s.Symbol, s.Title)
 		fmt.Fprintf(&b, "现价: %s | 24h: %+.2f%%\n", fmtPx(s.Price), s.Change24hPct)
+		if actionNote != "" {
+			fmt.Fprintf(&b, "执行状态: %s\n", actionNote)
+		}
 		for _, r := range s.Reasons {
 			fmt.Fprintf(&b, "%s\n", r)
 		}

@@ -81,15 +81,18 @@ type symbolState struct {
 
 	current1m    Candle
 	hasCurrent1m bool
-	closed1m     *RingBuffer
-	closed3m     *RingBuffer
-	closed10m    *RingBuffer
-	closed30m    *RingBuffer
-	closed1d     *RingBuffer
-	current1d    Candle
-	hasCurrent1d bool
+	closed1m         *RingBuffer
+	closed3m         *RingBuffer
+	closed5m         *RingBuffer
+	closed10m        *RingBuffer
+	closed30m        *RingBuffer
+	closed30mVersion uint64
+	closed1d         *RingBuffer
+	current1d        Candle
+	hasCurrent1d     bool
 
 	agg3m  aggBuilder
+	agg5m  aggBuilder
 	agg10m aggBuilder
 	agg30m aggBuilder
 }
@@ -99,10 +102,12 @@ func newSymbolState(symbol string) *symbolState {
 		symbol:    symbol,
 		closed1m:  NewRingBuffer(360),
 		closed3m:  NewRingBuffer(120),
+		closed5m:  NewRingBuffer(120),
 		closed10m: NewRingBuffer(120),
 		closed30m: NewRingBuffer(260),
 		closed1d:  NewRingBuffer(35),
 		agg3m:     aggBuilder{period: 3 * time.Minute},
+		agg5m:     aggBuilder{period: 5 * time.Minute},
 		agg10m:    aggBuilder{period: 10 * time.Minute},
 		agg30m:    aggBuilder{period: 30 * time.Minute},
 	}
@@ -159,11 +164,13 @@ func (s *symbolState) snapshotLocked() Snapshot {
 		History30mReady: s.history30mReady,
 		Current1m:       s.current1m,
 		HasCurrent1m:    s.hasCurrent1m,
-		Closed1m:        s.closed1m.Slice(),
-		Closed3m:        s.closed3m.Slice(),
-		Closed10m:       s.closed10m.Slice(),
-		Closed30m:       s.closed30m.Slice(),
-		Closed1d:        s.closed1d.Slice(),
+		Closed1m:         s.closed1m.Slice(),
+		Closed3m:         s.closed3m.Slice(),
+		Closed5m:         s.closed5m.Slice(),
+		Closed10m:        s.closed10m.Slice(),
+		Closed30m:        s.closed30m.Slice(),
+		Closed30mVersion: s.closed30mVersion,
+		Closed1d:         s.closed1d.Slice(),
 		Current1d:       s.current1d,
 		HasCurrent1d:    s.hasCurrent1d,
 	}
@@ -350,11 +357,15 @@ func (h *Hub) UpdateKline1m(symbol string, c Candle, eventTime time.Time) Snapsh
 		if b3, ok := st.agg3m.Add1m(c); ok {
 			st.closed3m.Push(b3)
 		}
+		if b5, ok := st.agg5m.Add1m(c); ok {
+			st.closed5m.Push(b5)
+		}
 		if b10, ok := st.agg10m.Add1m(c); ok {
 			st.closed10m.Push(b10)
 		}
 		if b30, ok := st.agg30m.Add1m(c); ok {
 			st.closed30m.Push(b30)
+			st.closed30mVersion++
 		}
 	}
 
@@ -409,10 +420,12 @@ func (h *Hub) Seed30m(symbol string, candles []Candle) {
 		closed = append(closed, c)
 	}
 	st.closed30m.ReplaceAll(closed)
+	st.closed30mVersion++
 	st.history30mReady = len(closed) >= 20
 }
 
-// Seed1m loads historical 1m klines and immediately aggregates closed 3m and 10m bars.
+// Seed1m loads historical 1m klines, merges any newer live WS bars already closed,
+// and immediately aggregates closed 3m, 10m, and pending 30m bars.
 func (h *Hub) Seed1m(symbol string, candles []Candle) {
 	if len(candles) == 0 {
 		return
@@ -422,29 +435,69 @@ func (h *Hub) Seed1m(symbol string, candles []Candle) {
 	defer st.mu.Unlock()
 
 	now := time.Now().UTC()
-	st.agg3m = aggBuilder{period: 3 * time.Minute}
-	st.agg10m = aggBuilder{period: 10 * time.Minute}
-	var closed1m []Candle
+	existingClosed := st.closed1m.Slice()
+	var merged []Candle
+	var lastSeedOpen time.Time
+
 	for i, c := range candles {
 		if i == len(candles)-1 && c.CloseTime.After(now) {
-			c.Closed = false
-			st.current1m = c
-			st.hasCurrent1m = true
-			if st.lastPrice == 0 {
-				st.lastPrice = c.Close
+			if !st.hasCurrent1m || c.OpenTime.After(st.current1m.OpenTime) {
+				c.Closed = false
+				st.current1m = c
+				st.hasCurrent1m = true
+				if st.lastPrice == 0 {
+					st.lastPrice = c.Close
+				}
 			}
 			continue
 		}
 		c.Closed = true
-		closed1m = append(closed1m, c)
-		if b3, ok := st.agg3m.Add1m(c); ok {
-			st.closed3m.Push(b3)
-		}
-		if b10, ok := st.agg10m.Add1m(c); ok {
-			st.closed10m.Push(b10)
+		merged = append(merged, c)
+		lastSeedOpen = c.OpenTime
+	}
+
+	// Preserve any newer closed 1m candles that arrived from WS during warmup.
+	for _, ex := range existingClosed {
+		if lastSeedOpen.IsZero() || ex.OpenTime.After(lastSeedOpen) {
+			merged = append(merged, ex)
 		}
 	}
-	st.closed1m.ReplaceAll(closed1m)
+
+	var last30mOpen time.Time
+	if last30, ok := st.closed30m.Last(); ok {
+		last30mOpen = last30.OpenTime
+	}
+
+	st.agg3m = aggBuilder{period: 3 * time.Minute}
+	st.agg5m = aggBuilder{period: 5 * time.Minute}
+	st.agg10m = aggBuilder{period: 10 * time.Minute}
+	st.agg30m = aggBuilder{period: 30 * time.Minute}
+
+	var closed3m []Candle
+	var closed5m []Candle
+	var closed10m []Candle
+	for _, c := range merged {
+		if b3, ok := st.agg3m.Add1m(c); ok {
+			closed3m = append(closed3m, b3)
+		}
+		if b5, ok := st.agg5m.Add1m(c); ok {
+			closed5m = append(closed5m, b5)
+		}
+		if b10, ok := st.agg10m.Add1m(c); ok {
+			closed10m = append(closed10m, b10)
+		}
+		if last30mOpen.IsZero() || c.OpenTime.After(last30mOpen.Add(30*time.Minute-time.Millisecond)) {
+			if b30, ok := st.agg30m.Add1m(c); ok {
+				st.closed30m.Push(b30)
+				st.closed30mVersion++
+			}
+		}
+	}
+
+	st.closed1m.ReplaceAll(merged)
+	st.closed3m.ReplaceAll(closed3m)
+	st.closed5m.ReplaceAll(closed5m)
+	st.closed10m.ReplaceAll(closed10m)
 }
 
 func (h *Hub) Snapshot(symbol string) (Snapshot, bool) {

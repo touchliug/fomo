@@ -23,15 +23,39 @@ type Sender interface {
 	Send(ctx context.Context, text string) error
 }
 
+type notifyJob struct {
+	ctx  context.Context
+	text string
+}
+
 type MultiNotifier struct {
-	senders []Sender
+	senders   []Sender
+	queue     chan notifyJob
+	closeOnce sync.Once
+	done      chan struct{}
 }
 
 func NewMultiNotifier(senders ...Sender) *MultiNotifier {
-	return &MultiNotifier{senders: senders}
+	m := &MultiNotifier{
+		senders: senders,
+		queue:   make(chan notifyJob, 256),
+		done:    make(chan struct{}),
+	}
+	go m.worker()
+	return m
 }
 
-func (m *MultiNotifier) Broadcast(ctx context.Context, text string) {
+func (m *MultiNotifier) worker() {
+	defer close(m.done)
+	for job := range m.queue {
+		m.deliver(job.ctx, job.text)
+	}
+}
+
+func (m *MultiNotifier) deliver(ctx context.Context, text string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var wg sync.WaitGroup
 	for _, s := range m.senders {
 		wg.Add(1)
@@ -45,6 +69,29 @@ func (m *MultiNotifier) Broadcast(ctx context.Context, text string) {
 		}(s)
 	}
 	wg.Wait()
+}
+
+// Broadcast enqueues a notification asynchronously so callers (e.g. WebSocket loops) never block on HTTP I/O.
+func (m *MultiNotifier) Broadcast(ctx context.Context, text string) {
+	if m == nil || len(m.senders) == 0 {
+		return
+	}
+	select {
+	case m.queue <- notifyJob{ctx: ctx, text: text}:
+	default:
+		log.Printf("[Notify] queue full (256), dropping notification to protect market loop")
+	}
+}
+
+// Close flushes queued notifications and stops the background dispatcher.
+func (m *MultiNotifier) Close() {
+	if m == nil {
+		return
+	}
+	m.closeOnce.Do(func() {
+		close(m.queue)
+		<-m.done
+	})
 }
 
 // ConsoleSender prints notifications to standard log output.

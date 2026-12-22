@@ -62,8 +62,10 @@ type Snapshot struct {
 	HasCurrent1m     bool
 	Closed1m         []Candle
 	Closed3m         []Candle
+	Closed5m         []Candle
 	Closed10m        []Candle
 	Closed30m        []Candle
+	Closed30mVersion uint64
 	Closed1d         []Candle
 	Current1d        Candle
 	HasCurrent1d     bool

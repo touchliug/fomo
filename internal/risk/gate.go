@@ -11,9 +11,10 @@ import (
 
 // Decision is the result of evaluating a trading signal against all risk rules.
 type Decision struct {
-	Allow        bool
-	NotionalUSDT float64
-	Reason       string
+	Allow             bool
+	NotionalUSDT      float64
+	Reason            string
+	DailyLossBreached bool
 }
 
 type Gate struct {
@@ -77,7 +78,11 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 		return Decision{Allow: false, Reason: fmt.Sprintf("已达最大同时持仓数上限 (%d)", cfg.Risk.MaxOpenPositions)}
 	}
 	if cfg.Risk.DailyMaxLossUSDT > 0 && rctx.DailyRealizedPL <= -cfg.Risk.DailyMaxLossUSDT {
-		return Decision{Allow: false, Reason: fmt.Sprintf("触发单日最大亏损熔断 (今日已实现 %.2f USDT <= -%.2f USDT)", rctx.DailyRealizedPL, cfg.Risk.DailyMaxLossUSDT)}
+		return Decision{
+			Allow:             false,
+			DailyLossBreached: true,
+			Reason:            fmt.Sprintf("触发单日最大亏损熔断 (今日已实现 %.2f USDT <= -%.2f USDT)", rctx.DailyRealizedPL, cfg.Risk.DailyMaxLossUSDT),
+		}
 	}
 
 	g.mu.Lock()
@@ -101,6 +106,12 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 	}
 	if notional <= 0 {
 		return Decision{Allow: false, Reason: "下单金额 <= 0"}
+	}
+	if cfg.Risk.MaxSingleOrderUSDT > 0 && notional > cfg.Risk.MaxSingleOrderUSDT {
+		return Decision{
+			Allow:  false,
+			Reason: fmt.Sprintf("下单金额 %.0f USDT 超过单笔硬上限 %.0f USDT", notional, cfg.Risk.MaxSingleOrderUSDT),
+		}
 	}
 
 	return Decision{

@@ -1,0 +1,209 @@
+package binance
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// OrderTradeEvent is the normalized Binance Futures ORDER_TRADE_UPDATE payload.
+type OrderTradeEvent struct {
+	EventTime     time.Time
+	Symbol        string
+	ClientOrderID string
+	OrderID       int64
+	Side          string // BUY | SELL
+	PositionSide  string // LONG | SHORT
+	OrderType     string // MARKET | LIMIT | STOP_MARKET
+	ExecType      string // NEW | TRADE | CANCELED | EXPIRED
+	OrderStatus   string // NEW | PARTIALLY_FILLED | FILLED | CANCELED | EXPIRED
+	AvgPrice      float64
+	LastPrice     float64
+	OrigQty       float64
+	CumFilledQty  float64
+	RealizedPnL   float64
+	Commission    float64
+}
+
+// UserDataStream maintains the Binance Futures authenticated WebSocket for real-time fills and stops.
+type UserDataStream struct {
+	tradeClient *TradeClient
+	wsBaseURL   string
+	proxyURL    string
+	onOrder     func(OrderTradeEvent)
+}
+
+func NewUserDataStream(tc *TradeClient, wsBaseURL, proxyURL string, onOrder func(OrderTradeEvent)) *UserDataStream {
+	// Normalize wsBaseURL: strip trailing /market if present so we connect to wss://fstream.binance.com/ws/<key>
+	base := strings.TrimRight(strings.TrimSpace(wsBaseURL), "/")
+	base = strings.TrimSuffix(base, "/market")
+	return &UserDataStream{
+		tradeClient: tc,
+		wsBaseURL:   base,
+		proxyURL:    strings.TrimSpace(proxyURL),
+		onOrder:     onOrder,
+	}
+}
+
+func (u *UserDataStream) dialer() *websocket.Dialer {
+	d := &websocket.Dialer{
+		HandshakeTimeout: 15 * time.Second,
+		Proxy:            http.ProxyFromEnvironment,
+	}
+	if u.proxyURL != "" {
+		if pu, err := url.Parse(u.proxyURL); err == nil {
+			d.Proxy = http.ProxyURL(pu)
+		}
+	}
+	return d
+}
+
+// Run blocks until ctx is canceled, maintaining listenKey keepalive and auto-reconnecting on drop.
+func (u *UserDataStream) Run(ctx context.Context) {
+	if u.tradeClient == nil || !u.tradeClient.HasCredentials() {
+		return
+	}
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		key, err := u.tradeClient.CreateListenKey(ctx)
+		if err != nil {
+			log.Printf("[UDS] create listenKey failed: %v (retry in %s)", err, backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+
+		endpoint := u.wsBaseURL + "/ws/" + key
+		conn, _, err := u.dialer().DialContext(ctx, endpoint, nil)
+		if err != nil {
+			log.Printf("[UDS] connect failed: %v (retry in %s)", err, backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+
+		log.Printf("[UDS] connected to Binance User Data Stream")
+		backoff = time.Second
+
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		})
+		conn.SetPingHandler(func(appData string) error {
+			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+			return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+		})
+
+		done := make(chan struct{})
+		go func() {
+			pingTicker := time.NewTicker(25 * time.Second)
+			keepTicker := time.NewTicker(25 * time.Minute)
+			defer pingTicker.Stop()
+			defer keepTicker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					_ = conn.Close()
+					return
+				case <-pingTicker.C:
+					_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				case <-keepTicker.C:
+					if err := u.tradeClient.KeepAliveListenKey(ctx); err != nil {
+						log.Printf("[UDS] keepalive failed: %v (forcing reconnect)", err)
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+		}()
+
+		for {
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("[UDS] read error: %v (reconnecting)", err)
+				}
+				break
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+			u.dispatch(payload)
+		}
+
+		close(done)
+		_ = conn.Close()
+	}
+}
+
+func (u *UserDataStream) dispatch(raw []byte) {
+	if u.onOrder == nil {
+		return
+	}
+	var msg struct {
+		EventType string `json:"e"`
+		EventTime int64  `json:"E"`
+		Order     struct {
+			Symbol       string `json:"s"`
+			ClientID     string `json:"c"`
+			Side         string `json:"S"`
+			OrderType    string `json:"o"`
+			ExecType     string `json:"x"`
+			OrderStatus  string `json:"X"`
+			OrderID      int64  `json:"i"`
+			OrigQty      string `json:"q"`
+			LastPrice    string `json:"L"`
+			AvgPrice     string `json:"ap"`
+			CumFilledQty string `json:"z"`
+			Commission   string `json:"n"`
+			RealizedPnL  string `json:"rp"`
+			PositionSide string `json:"ps"`
+		} `json:"o"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		log.Printf("[UDS] decode error: %v", err)
+		return
+	}
+	if msg.EventType != "ORDER_TRADE_UPDATE" {
+		return
+	}
+	o := msg.Order
+	u.onOrder(OrderTradeEvent{
+		EventTime:     time.UnixMilli(msg.EventTime).UTC(),
+		Symbol:        o.Symbol,
+		ClientOrderID: o.ClientID,
+		OrderID:       o.OrderID,
+		Side:          o.Side,
+		PositionSide:  o.PositionSide,
+		OrderType:     o.OrderType,
+		ExecType:      o.ExecType,
+		OrderStatus:   o.OrderStatus,
+		AvgPrice:      parseFloat(o.AvgPrice),
+		LastPrice:     parseFloat(o.LastPrice),
+		OrigQty:       parseFloat(o.OrigQty),
+		CumFilledQty:  parseFloat(o.CumFilledQty),
+		RealizedPnL:   parseFloat(o.RealizedPnL),
+		Commission:    parseFloat(o.Commission),
+	})
+}

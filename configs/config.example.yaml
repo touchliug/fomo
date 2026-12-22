@@ -32,12 +32,15 @@ trading:
     allow_long: true              # 允许暴跌插针接多
     min_amp_1k_pct: 8.0           # Pin 1K 触发最小振幅 (%)
     min_amp_2k_pct: 8.0           # Pin 2K 合成触发最小振幅 (%)
+    high_price_threshold: 30.0    # 高价币价格门槛 (USDT)
+    high_price_min_amp_pct: 1.0   # 高价币 Pin 触发最小振幅 (%)
+    high_price_cross_ref_pct: 5.0 # 高价币 10m 金叉参考幅度 (%)
     tier2_amp_pct: 25.0           # 加强档位振幅阈值 (%)
     tier1_order_usdt: 200.0       # 8-25% 下单金额 (USDT)
     tier2_order_usdt: 400.0       # 25%+ 下单金额 (USDT)
     max_negative_stars: -1        # 不抵消星级放行门槛：负星 >= -1 放行，<= -2 仅警报不下单
     min_positive_stars: 0         # 正星最低要求（0 表示不强制要求正星）
-    boll_body_q_threshold: 2.5    # 实体/BOLL宽度比 Q 阈值，达到则扣 -1 星
+    boll_body_q_threshold: 1.3    # 实体/BOLL宽度比 Q 阈值，达到则扣 -1 星
     cross_ref_pct_threshold: 10.0 # 10m M14/中轨金叉基准价偏离提示阈值 (%)
     resistance_cluster_pct: 0.4   # 30m 历史支撑/压力位聚类容差 (%)
     resistance_pivot_span: 2      # 30m 局部枢轴左右确认根数
@@ -55,11 +58,14 @@ trading:
     auto_limit_rise_pct: 15.0
     volume_drop_short_enabled: true
     volume_drop_order_usdt: 200.0
+    volume_drop_vol_mult: 3.0     # 5m 放量倍数门槛（相对近 20 根均量）
+    volume_drop_min_body_pct: 2.0 # 5m 阴线实体最小跌幅 (%)
 
   eth:
     enabled: false
     unilateral_spread_usdt: 100.0
     order_qty_eth: 10.0
+    window_minutes: 5             # 5m 滑动窗口逆势接针
     manual_close_limit_enabled: false
     manual_close_limit_qty_eth: 2.0
     manual_close_rise_spread_usdt: 25.0
@@ -71,15 +77,17 @@ trading:
       - "ETHUSDT"
       - "SOLUSDT"
     near_30m_resistance_enabled: true
-    near_30m_resistance_pct: 0.8
+    near_30m_resistance_pct: 1.2
 
 risk:
   max_open_positions: 5           # 最大同时持仓数
   daily_max_loss_usdt: 500.0      # 单日最大已实现亏损熔断 (USDT)
+  max_single_order_usdt: 1000.0   # 单笔最大下单名义价值硬上限 (USDT，0=不限)
   require_20d_history: true       # 20 日高低点数据不完整时强制暂停下单
   max_ws_delay_seconds: 5         # 行情延迟超过此秒数时暂停下单
   paper_slippage_bps: 5.0         # 模拟盘单边滑点 (基点, 5 = 0.05%)
-  paper_fee_bps: 4.0              # 模拟盘单边手续费 (基点, 4 = 0.04%)
+  paper_fee_bps: 4.0              # 模拟盘 Taker 手续费 (基点, 4 = 0.04%)
+  paper_maker_fee_bps: 2.0        # 模拟盘 Maker 限价单手续费 (基点, 2 = 0.02%)
 
 notify:
   console: true                   # 在终端打印完整警报与回执日志
@@ -100,6 +108,7 @@ notify:
 api:
   enabled: true
   listen_addr: "127.0.0.1:8080"
+  auth_token: ""                  # 可选：暴露公网/局域网时建议设置（可用环境变量 FOMO_API_TOKEN 覆盖）
 
 storage:
   sqlite_path: "data/fomo.db"
