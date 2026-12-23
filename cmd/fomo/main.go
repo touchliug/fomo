@@ -724,7 +724,7 @@ func main() {
 		}
 	})
 
-	// Periodically refresh active USDT perpetuals & optional Daily Watchlist auto-pool.
+	// Periodically refresh active USDT perpetuals (30m).
 	go func() {
 		ticker := time.NewTicker(30 * time.Minute)
 		defer ticker.Stop()
@@ -750,27 +750,54 @@ func main() {
 					go warmupHistory(ctx, restClient, hub, newlyAdded, curCfg)
 					log.Printf("[Market] dynamically discovered and subscribed %d new perpetuals: %v", len(newlyAdded), newlyAdded)
 				}
-				if curCfg.Trading.DailyWatchlist.AutoPoolEnabled {
-					if tickers, tErr := restClient.Get24hTickers(ctx); tErr == nil {
-						selected, added, removed := strategy.SelectAutoPool(tickers, curCfg.Trading.DailyWatchlist, curCfg.Exchange.ExcludeSymbols)
-						if len(added) > 0 || len(removed) > 0 {
-							_, _ = cfgMgr.Update(func(c *config.Config) error {
-								c.Trading.DailyWatchlist.Symbols = selected
-								return nil
-							})
-							for _, sym := range added {
-								if addMonitored(sym) {
-									wsMgr.SubscribeSymbols(sym)
-									go warmupSymbol(ctx, restClient, hub, sym, cfgMgr.Get())
-								}
-							}
-							for _, sym := range removed {
-								_ = activeExec().CancelLimitOrder(ctx, sym, "DAILY_LIMIT_TIER2")
-							}
-							log.Printf("[AutoPool] watchlist updated (%d total): +%v -%v", len(selected), added, removed)
-							notifier.Broadcast(ctx, fmt.Sprintf("🔄 [日K名单自动选币更新]\n当前共 %d 个标的\n新增: %v\n移除: %v", len(selected), added, removed))
+			}
+		}
+	}()
+
+	// Periodically refresh optional Daily Watchlist auto-pool using configured auto_pool_refresh_minutes.
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		lastRefresh := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				curCfg := cfgMgr.Get()
+				if !curCfg.Trading.DailyWatchlist.AutoPoolEnabled {
+					continue
+				}
+				intervalMin := curCfg.Trading.DailyWatchlist.AutoPoolRefreshMinutes
+				if intervalMin <= 0 {
+					intervalMin = 30
+				}
+				if time.Since(lastRefresh) < time.Duration(intervalMin)*time.Minute {
+					continue
+				}
+				lastRefresh = time.Now()
+				tickers, tErr := restClient.Get24hTickers(ctx)
+				if tErr != nil {
+					log.Printf("[AutoPool] fetch tickers warning: %v", tErr)
+					continue
+				}
+				selected, added, removed := strategy.SelectAutoPool(tickers, curCfg.Trading.DailyWatchlist, curCfg.Exchange.ExcludeSymbols)
+				if len(added) > 0 || len(removed) > 0 {
+					_, _ = cfgMgr.Update(func(c *config.Config) error {
+						c.Trading.DailyWatchlist.Symbols = selected
+						return nil
+					})
+					for _, sym := range added {
+						if addMonitored(sym) {
+							wsMgr.SubscribeSymbols(sym)
+							go warmupSymbol(ctx, restClient, hub, sym, cfgMgr.Get())
 						}
 					}
+					for _, sym := range removed {
+						_ = activeExec().CancelLimitOrder(ctx, sym, "DAILY_LIMIT_TIER2")
+					}
+					log.Printf("[AutoPool] watchlist updated (%d total): +%v -%v", len(selected), added, removed)
+					notifier.Broadcast(ctx, fmt.Sprintf("🔄 [日K名单自动选币更新]\n当前共 %d 个标的\n新增: %v\n移除: %v", len(selected), added, removed))
 				}
 			}
 		}

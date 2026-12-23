@@ -82,8 +82,8 @@ func (g *Gate) Check(sig strategy.Signal, rctx Context) Decision {
 	if rctx.HasOpenSymbol {
 		return Decision{Allow: false, Reason: "该币种已有持仓，跳过重复开仓"}
 	}
-	if cfg.Risk.MaxOpenPositions > 0 && rctx.OpenPositions >= cfg.Risk.MaxOpenPositions {
-		return Decision{Allow: false, Reason: fmt.Sprintf("已达最大同时持仓数上限 (%d)", cfg.Risk.MaxOpenPositions)}
+	if cfg.Risk.MaxOpenPositions > 0 && rctx.OpenPositions+rctx.OpenLimits >= cfg.Risk.MaxOpenPositions {
+		return Decision{Allow: false, Reason: fmt.Sprintf("已达最大同时持仓/挂单槽位上限 (%d, 持仓 %d / 挂单 %d)", cfg.Risk.MaxOpenPositions, rctx.OpenPositions, rctx.OpenLimits)}
 	}
 	if cfg.Risk.MaxSameDirectionPositions > 0 && rctx.SameDirectionPositions >= cfg.Risk.MaxSameDirectionPositions {
 		return Decision{Allow: false, Reason: fmt.Sprintf("已达同方向最大持仓上限 (%d)", cfg.Risk.MaxSameDirectionPositions)}

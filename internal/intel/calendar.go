@@ -247,7 +247,7 @@ func (w *CalendarWatcher) EvaluateAlerts(now time.Time) {
 
 	for _, ev := range remindList {
 		if w.onAlert != nil {
-			mins := int(time.Until(ev.Time).Minutes())
+			mins := int(ev.Time.Sub(now).Minutes())
 			if mins < 0 {
 				mins = 0
 			}

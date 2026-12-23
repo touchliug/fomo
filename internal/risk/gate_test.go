@@ -78,6 +78,9 @@ func TestGateChecks(t *testing.T) {
 	if dec := g.Check(baseSignal(), Context{Cfg: cfg, OpenPositions: 5, Now: now}); dec.Allow {
 		t.Fatalf("expected max open positions to block")
 	}
+	if dec := g.Check(baseSignal(), Context{Cfg: cfg, OpenPositions: 3, OpenLimits: 2, Now: now}); dec.Allow {
+		t.Fatalf("expected combined open positions + open limits to block")
+	}
 	if dec := g.Check(baseSignal(), Context{Cfg: cfg, DailyRealizedPL: -500, Now: now}); dec.Allow || !dec.DailyLossBreached {
 		t.Fatalf("expected daily max loss breach flag, got %+v", dec)
 	}
